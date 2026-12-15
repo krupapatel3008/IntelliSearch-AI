@@ -1,0 +1,121 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --hl-keyword: #cf222e;
+  --hl-string: #0a3069;
+  --hl-number: #0550ae;
+  --hl-comment: #6e7781;
+  --hl-title: #8250df;
+  --hl-attr: #116329;
+  --hl-built-in: #953800;
+}
+
+.dark {
+  color-scheme: dark;
+  --hl-keyword: #ff7b72;
+  --hl-string: #a5d6ff;
+  --hl-number: #79c0ff;
+  --hl-comment: #8b949e;
+  --hl-title: #d2a8ff;
+  --hl-attr: #7ee787;
+  --hl-built-in: #ffa657;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+.markdown-body :not(pre) > code {
+  border-radius: 0.375rem;
+  background: rgb(241 245 249);
+  padding: 0.125rem 0.35rem;
+  font-weight: 400;
+  font-size: 0.85em;
+}
+
+.dark .markdown-body :not(pre) > code {
+  background: rgb(30 41 59);
+}
+
+.markdown-body :not(pre) > code::before,
+.markdown-body :not(pre) > code::after {
+  content: none;
+}
+
+.markdown-body pre {
+  background: rgb(15 23 42);
+  color: rgb(226 232 240);
+}
+
+.markdown-body pre code {
+  background: transparent;
+  color: inherit;
+  font-size: 0.8rem;
+  line-height: 1.6;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal {
+  color: var(--hl-keyword);
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-addition {
+  color: var(--hl-string);
+}
+
+.hljs-number,
+.hljs-variable,
+.hljs-template-variable {
+  color: var(--hl-number);
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: var(--hl-comment);
+  font-style: italic;
+}
+
+.hljs-title,
+.hljs-function,
+.hljs-section {
+  color: var(--hl-title);
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-property {
+  color: var(--hl-attr);
+}
+
+.hljs-built_in,
+.hljs-type,
+.hljs-params {
+  color: var(--hl-built-in);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  border-radius: 9999px;
+  background: rgb(148 163 184 / 0.35);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(148 163 184 / 0.55);
+}

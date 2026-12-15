@@ -1,0 +1,9 @@
+DEMO SAMPLE DOCUMENT — PROJECT ATLAS (FICTIONAL / SYNTHETIC)
+
+This file is synthetic sample content created only for demonstrating IntelliSearch AI document search. Project Atlas is a fictional project and none of the details below describe a real organization, library, or event.
+
+Project Atlas is a fictional community library catalog project launched in March 2024. Its two main goals are: first, to help small libraries catalog books with a simple offline-first tool; and second, to provide a weekly reading-circle schedule for participating branches.
+
+The project team has five volunteers and meets every Thursday evening. Project Atlas stores its catalog in a local SQLite database on library computers and does not send patron records to external servers.
+
+The first pilot library was the fictional Riverside Branch, which joined Project Atlas in June 2024. The pilot uses a single desktop computer and a printed backup of the catalog updated every Friday.
