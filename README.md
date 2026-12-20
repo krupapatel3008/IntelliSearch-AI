@@ -1,19 +1,14 @@
 # IntelliSearch AI
 
-A local-first, citation-backed research assistant: streamed AI chat, document RAG
-over your own PDF/TXT/DOCX/PNG/JPG files (with Tesseract OCR for scanned PDF
-pages and images), semantic vector search, an interactive React Flow knowledge
-graph extracted from your documents, and optional web search — built with
-React 19 + TypeScript + Tailwind CSS on the frontend and FastAPI + SQLite +
-ChromaDB + local Sentence Transformers on the backend, with local **Llama 3.2
-via Ollama** as the default answer engine.
+**IntelliSearch AI is a local-first, AI-powered research assistant that helps users search, understand, and explore their own documents through citation-backed conversations.**
 
-**Why it exists:** general chatbots confidently hallucinate and cannot search
-your private files. IntelliSearch AI grounds document answers strictly in
-retrieved excerpts, shows the exact source document, page, chunk and snippet,
-and refuses honestly ("I couldn't find enough information…") instead of
-inventing facts or citations. Default chat, embeddings, and document QA all run
-locally with no paid API key; API keys, when used at all, stay on the server.
+It combines streamed AI chat, Retrieval-Augmented Generation (RAG), semantic vector search, OCR for scanned documents and images, an interactive knowledge graph, and optional web search.
+
+Built with **React 19, TypeScript, and Tailwind CSS** on the frontend, and **FastAPI, SQLite, ChromaDB, and Sentence Transformers** on the backend. It uses **Llama 3.2 through Ollama** as its default local AI model.
+
+**Why it exists:** General-purpose chatbots can generate unsupported answers and cannot automatically search a user's private documents. IntelliSearch AI addresses this by grounding document-based responses in retrieved content and providing source references, including document names, page numbers, chunks, and supporting excerpts. When sufficient evidence is unavailable, it communicates that limitation instead of inventing answers or citations.
+
+The default document-question-answering workflow runs locally without requiring a paid AI API key. Optional external services are configured separately, with API keys kept on the server.
 
 ---
 
@@ -62,7 +57,7 @@ document viewer, and web-search citations.
 | Area | What works |
 | --- | --- |
 | **Dashboard** (`/dashboard`) | Live counts (documents, chunks, conversations, messages), AI model + Ollama health, web-search configuration status, RAG pipeline explainer, recent conversations and documents, quick-action links. |
-| **Chat** (`/chat`, `/chat/:id`) | Streaming answers from local Ollama Llama 3.2 via SSE (`user_message` → `token`… → `done`/`error`), Markdown + syntax highlighting, copy/regenerate, auto-titling, persistent multi-conversation memory in SQLite (create, rename inline, delete, reopen; strict `user_id` scoping). |
+| **Chat** (`/chat`, `/chat/:id`) | Streaming answers from local Ollama Llama 3.2 via SSE (`user_message` → `token`… → `done`/`error`), Markdown + syntax highlighting, copy/regenerate, auto-titling, persistent conversation history in SQLite (create, rename inline, delete, reopen; strict `user_id` scoping). |
 | **Documents mode (RAG)** | Upload PDF/TXT/DOCX/PNG/JPG → extraction (Tesseract OCR only for image-only PDF pages and images) → overlapping chunks (page-aware) → local 384-dim embeddings → ChromaDB → hybrid retrieval (dense cosine + lexical overlap rerank) → numbered context → grounded Llama 3.2 answer with `[n]` citations: filename, page, chunk index, snippet, and a direct **Open source** link into the document viewer. Static honest refusal when nothing relevant is retrieved (no LLM call). |
 | **OCR** | Real Tesseract OCR via the local CLI for scanned image-only PDF pages and PNG/JPG uploads; page numbers are preserved and OCR text flows through the same chunking → embedding → ChromaDB → RAG pipeline. Text-based PDFs/TXT/DOCX never invoke OCR (fast path works even without Tesseract). Document metadata stores `ocr_used`/`ocr_page_count`; failures surface a clear OCR error and no chunks/vectors are kept. |
 | **Knowledge graph** (`/graph`) | Deterministic, rule-based extraction of entities and relationships from the **actual indexed document text** (no LLM, no random/fabricated edges). Persisted in SQLite (`graph_entities`, `graph_relationships`, `graph_evidence`, `graph_entity_mentions`) with per-user unique constraints and idempotent re-indexing. Interactive React Flow (`@xyflow/react`) canvas with document filter; clicking a node shows its relationships, exact supporting sentence evidence with page/chunk, and links to source documents/chunks. Insufficient text yields an honest empty state. Deleting a document cleans up its graph evidence/mentions and prunes orphan relationships/entities while preserving shared graph data. |
@@ -110,7 +105,7 @@ flowchart LR
     subgraph Browser["Browser — React 19 + Vite + TypeScript + Tailwind SPA"]
         Pages["Pages: Dashboard, Chat, Semantic search, Documents, Document viewer, Knowledge graph, Settings"]
         Client["services/api.ts — typed fetch + SSE reader"]
-        LS[("localStorage: theme, provider, model, RAG prefs, chat mode")]
+        LS[("localStorage: theme and application preferences")]
         Pages --> Client
         Pages --> LS
     end
@@ -162,7 +157,7 @@ flowchart TD
     I --> J["Keep chunks with hybrid score ≥ 0.25 AND ≥ 0.65 × best score; take top_k"]
     J --> K["Build numbered context ≤ 6000 chars: [n] filename (page p) + excerpt"]
     K --> L["RAG system prompt (excerpts are untrusted data) + history → local Ollama llama3.2"]
-    L --> M["Stream SSE tokens; save answer + citations for included excerpts"]
+    L --> M["Stream SSE tokens; save answer + retrieved source citations"]
     M --> N["Sources panel: title, page, snippet, Open source → document viewer"]
     J -->|"none pass"| O["Static 'couldn't find enough information' answer, citations: null, LLM NOT called"]
 ```
@@ -210,7 +205,7 @@ Key details:
 | Relational DB | SQLite + SQLAlchemy ORM | Zero-config local persistence for users, conversations, messages, citations, documents, and the knowledge graph (`graph_*` tables). |
 | Document parsing | PyMuPDF (PDF), python-docx (DOCX), multi-encoding decoder (TXT), Tesseract OCR CLI (image-only PDF pages + PNG/JPG) | Page-aware PDF extraction for page citations; OCR is invoked only when a PDF page has no extractable text but has images, or for PNG/JPG uploads. No Python OCR wrapper dependency — Tesseract is called via subprocess. |
 | Knowledge graph | Deterministic regex/rule extractor over extracted text + React Flow (`@xyflow/react`) | Real entities/relationships with exact supporting sentence evidence, no LLM generation or fabricated edges; interactive node/relationship/evidence viewer. |
-| Web search | Tavily (optional) | Search API returning LLM-ready snippets; behind a swap-able interface; unconfigured by default. |
+| Web search | Tavily (optional) | Search API returning LLM-ready snippets; behind a replaceable interface; requires `TAVILY_API_KEY` for live retrieval. |
 | Tests | pytest + httpx mock transports; Vitest + Testing Library | No network or API keys needed for automated tests; real ChromaDB tests included. |
 
 ---
@@ -242,8 +237,8 @@ The backend defaults to `LLM_PROVIDER=ollama`, `OLLAMA_BASE_URL=http://localhost
 ### 3. Backend
 
 ```bash
-cd "/Users/krupapatel/Desktop/AI Assistant/backend"
-/opt/homebrew/bin/python3.11 -m venv .venv
+cd backend
+python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
@@ -257,8 +252,10 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 ### 4. Frontend
 
+Open a second terminal from the project root:
+
 ```bash
-cd "/Users/krupapatel/Desktop/AI Assistant/frontend"
+cd frontend
 npm install
 cp .env.example .env
 npm run dev
@@ -471,7 +468,7 @@ empty state, global empty state, error retry).
 
 1. Start Ollama (`ollama serve`), backend, and frontend as above.
 2. Open `http://localhost:5173` → Dashboard shows "Backend connected", Ollama
-   `llama3.2`, web search "Not configured".
+   `llama3.2`, and the current Web search configuration status.
 3. Settings → **Test Connection** → "Connected to Ollama…".
 4. Documents → upload `docs/samples/project-atlas-sample.pdf` (or `.txt`) →
    progress bar → **Ready** with pages/chunks.
@@ -547,7 +544,7 @@ empty state, global empty state, error retry).
 ## Project structure
 
 ```
-AI Assistant/
+IntelliSearch-AI/
 ├── backend/
 │   ├── app/
 │   │   ├── main.py              # FastAPI app, CORS, lifespan, exception mapping
@@ -585,7 +582,7 @@ AI Assistant/
 │   ├── DEMO_GUIDE.md            # demo checklist, script, viva Q&A, troubleshooting
 │   ├── INTERVIEW_PREP.md        # 60-second pitch, technical walkthrough, 15 Q&As
 │   ├── samples/                 # synthetic sample document (TXT + PDF)
-│   └── screenshots/             # genuine screenshots from the 2026-12-15 verification run
+│   └── screenshots/             # genuine application screenshots
 ├── .gitignore
 └── README.md
 ```
@@ -630,25 +627,3 @@ AI Assistant/
   legitimately produce no relationships (the UI shows this honestly). Re-upload
   a ready document if it was indexed before graph extraction existed.
 - **ChromaDB issues** — stop backend, delete `backend/chroma_data/` and re-upload documents (derived data).
-
-## Resume points
-
-- Built an end-to-end local RAG system (FastAPI + SQLite + ChromaDB + Sentence
-  Transformers + Ollama Llama 3.2) with page-aware citations and a document
-  viewer; verified live in an isolated headless browser.
-- Diagnosed and fixed a real retrieval quality bug found during browser
-  testing: dense-only retrieval missed an answer-bearing chunk below threshold;
-  implemented hybrid dense + lexical reranking over an expanded candidate pool
-  with a relative score floor, plus a regression test (172 backend tests pass).
-- Extended the pipeline with real Tesseract OCR (scanned image-only PDF pages +
-  PNG/JPG, page-preserving chunks flowing through the existing RAG pipeline,
-  OCR status/error metadata) and a persistent deterministic knowledge graph
-  (SQLite entities/relationships/evidence with dedupe and deletion cleanup)
-  visualized with React Flow, verified live including a real backend restart
-  and OCR-grounded RAG citations.
-- Designed honest AI behavior: static refusal with no LLM call when evidence is
-  missing, prompt-injection guards on untrusted retrieved text, no silent cloud
-  fallback, and clear provider configuration errors.
-- Implemented real vector semantic search, streaming SSE chat with persistent
-  multi-conversation memory, upload progress, and responsive dashboard/document
-  UI (71 frontend tests, typecheck clean, production build passing).
