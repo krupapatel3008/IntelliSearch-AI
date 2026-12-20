@@ -445,22 +445,104 @@ def _clean_candidate(raw: str) -> tuple[str, str] | None:
     return name, normalized
 
 
+GENERIC_ENTITY_PHRASES = frozenset(
+    {
+        "detailed study notes",
+        "characteristics of big data",
+        "big data analytics",
+        "vs of big",
+    }
+)
+
+GENERIC_ENTITY_TERMS = frozenset(
+    {
+        "how",
+        "what",
+        "use",
+        "no",
+        "exam",
+        "question",
+    }
+)
+
+
+
+GENERIC_ENTITY_PHRASES = frozenset(
+    {
+        "detailed study notes",
+        "study notes",
+        "big data analytics",
+        "characteristics of big data",
+        "table of contents",
+        "learning objectives",
+        "important questions",
+        "short answer questions",
+        "long answer questions",
+        "multiple choice questions",
+        "frequently asked questions",
+        "key takeaways",
+        "conclusion",
+        "introduction",
+        "overview",
+        "summary",
+        "references",
+        "bibliography",
+        "advantages and disadvantages",
+        "question and answer",
+    }
+)
+
+GENERIC_SINGLE_WORDS = frozenset(
+    {
+        "how",
+        "what",
+        "why",
+        "when",
+        "where",
+        "who",
+        "which",
+        "whom",
+        "whose",
+        "exam",
+        "question",
+        "output",
+        "input",
+        "example",
+        "historical",
+        "generative",
+    }
+)
+
+
 def _is_valid_entity(name: str, normalized: str, mid_caps: set[str]) -> bool:
     tokens = name.split()
+    folded = normalized.casefold()
+
+    if folded in GENERIC_ENTITY_PHRASES:
+        return False
+
+    if len(tokens) == 1 and folded in GENERIC_SINGLE_WORDS:
+        return False
+
     if len(tokens) > 1:
         return True
+
     word = tokens[0]
     if len(word) < 2:
         return False
-    folded = word.casefold()
+
     if folded in LEADING_STOPWORDS:
         return False
+
     if re.fullmatch(r"[A-Z]{2,6}", word):
         return word not in ACRONYM_STOPWORDS
+
     if folded in TECH_TERMS:
         return True
+
     if folded in MONTHS or folded in WEEKDAYS:
         return True
+
     return folded in mid_caps
 
 
@@ -618,20 +700,54 @@ def extract_graph(chunks: Sequence[ChunkLike]) -> GraphExtraction:
                     per_chunk[chunk_index] = page_number
 
             evidence_sentence = sentence[:EVIDENCE_MAX_CHARS].strip()
+            active_source: str | None = None
+            active_relation: str | None = None
+
             for left, right in zip(sentence_mentions, sentence_mentions[1:]):
                 left_norm = str(left["normalized"])
                 right_norm = str(right["normalized"])
+
                 if left_norm == right_norm:
+                    active_source = None
+                    active_relation = None
                     continue
+
                 connector = sentence[int(left["end"]) : int(right["start"])]
                 relation = _relation_label(connector)
+
+                if relation is not None:
+                    active_source = left_norm
+                    active_relation = relation
+                elif active_source is not None and active_relation is not None:
+                    is_list_connector = bool(
+                        re.fullmatch(
+                            r"\s*(?:,\s*|\s+(?:and|or)\s+|,\s*(?:and|or)\s*)",
+                            connector,
+                            flags=re.IGNORECASE,
+                        )
+                    )
+                    if is_list_connector and left_norm != active_source:
+                        relation = active_relation
+                    else:
+                        active_source = None
+                        active_relation = None
+
                 if relation is None:
                     continue
-                key = (left_norm, right_norm, relation, chunk_index, evidence_sentence)
+
+                source_norm = active_source or left_norm
+                key = (
+                    source_norm,
+                    right_norm,
+                    relation,
+                    chunk_index,
+                    evidence_sentence,
+                )
                 if key in relationships:
                     continue
+
                 relationships[key] = ExtractedRelationship(
-                    source=left_norm,
+                    source=source_norm,
                     target=right_norm,
                     relation=relation,
                     chunk_index=chunk_index,

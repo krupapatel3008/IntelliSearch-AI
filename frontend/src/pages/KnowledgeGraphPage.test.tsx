@@ -50,6 +50,9 @@ vi.mock('@xyflow/react', () => ({
       </button>
     </div>
   ),
+  BackgroundVariant: {
+    Dots: 'dots',
+  },
   Background: () => null,
   Controls: () => null,
   MiniMap: () => null,
@@ -293,9 +296,15 @@ function renderPage(entry = '/graph') {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks()
-  mockedApi.getGraphStatus.mockResolvedValue({ job: null, documents: [] })
-  mockedApi.getKnowledgeGraph.mockResolvedValue(emptyGraph)
+  mockedApi.getGraphStatus
+    .mockReset()
+    .mockResolvedValue({ job: null, documents: [] })
+
+  mockedApi.getKnowledgeGraph
+    .mockReset()
+    .mockResolvedValue(emptyGraph)
+
+  mockedApi.rebuildKnowledgeGraph.mockReset()
 })
 
 describe('KnowledgeGraphPage', () => {
@@ -449,7 +458,8 @@ describe('KnowledgeGraphPage', () => {
         force: false,
       })
     })
-    expect(await screen.findByText(/Generating knowledge graph…/)).toBeInTheDocument()
+    expect(await screen.findByText('Generating graph…')).toBeInTheDocument()
+
     expect(
       screen.getByRole('progressbar', { name: 'Graph generation progress' }),
     ).toHaveAttribute('aria-valuenow', '1')
@@ -458,7 +468,7 @@ describe('KnowledgeGraphPage', () => {
     await waitFor(
       () => {
         expect(
-          screen.getByText(/Graph generated for 1 document \(1 skipped as already processed\)\./),
+          screen.getByText(/Graph generated for 1 document \(1 skipped\)\./),
         ).toBeInTheDocument()
       },
       { timeout: 4000 },

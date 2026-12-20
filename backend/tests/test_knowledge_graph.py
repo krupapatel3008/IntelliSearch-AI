@@ -57,6 +57,7 @@ def test_extract_graph_entities_relationships_and_exact_evidence():
     }
     assert edges == {
         ("intellisearch ai", "fastapi", "uses"),
+        ("intellisearch ai", "chromadb", "uses"),
         ("ollama", "llama", "powers"),
     }
     uses = next(
@@ -68,6 +69,65 @@ def test_extract_graph_entities_relationships_and_exact_evidence():
     assert uses.chunk_index == 0
     assert uses.page_number == 1
 
+def test_extract_graph_handles_multiple_objects_in_relationship_list():
+    result = extract_graph(
+        [
+            IndexedChunk(
+                0,
+                1,
+                "IntelliSearch AI uses FastAPI, ChromaDB, and Ollama.",
+            )
+        ]
+    )
+
+    edges = {
+        (relationship.source, relationship.target, relationship.relation)
+        for relationship in result.relationships
+    }
+
+    assert edges == {
+        ("intellisearch ai", "fastapi", "uses"),
+        ("intellisearch ai", "chromadb", "uses"),
+        ("intellisearch ai", "ollama", "uses"),
+    }
+
+    assert all(
+        relationship.sentence
+        == "IntelliSearch AI uses FastAPI, ChromaDB, and Ollama."
+        for relationship in result.relationships
+    )
+    assert all(relationship.chunk_index == 0 for relationship in result.relationships)
+    assert all(relationship.page_number == 1 for relationship in result.relationships)
+
+
+def test_extract_graph_filters_generic_headings_but_preserves_concepts():
+    result = extract_graph(
+        [
+            IndexedChunk(
+                0,
+                1,
+                "The course covers Big Data, Privacy, Security, GANs, and VAEs. "
+                "Detailed Study Notes include BIG DATA ANALYTICS. "
+                "Students ask How, What, and Question.",
+            )
+        ]
+    )
+
+    names = {entity.name.casefold() for entity in result.entities.values()}
+
+    assert {
+        "big data",
+        "privacy",
+        "security",
+        "gans",
+        "vaes",
+    } <= names
+
+    assert "detailed study notes" not in names
+    assert "big data analytics" not in names
+    assert "how" not in names
+    assert "what" not in names
+    assert "question" not in names
 
 def test_extract_graph_does_not_fabricate_unclear_relationships():
     result = extract_graph(
