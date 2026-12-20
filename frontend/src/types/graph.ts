@@ -96,3 +96,78 @@ export interface GraphStatusResponse {
   job: GraphRebuildJob | null
   documents: GraphDocumentStatus[]
 }
+
+/** View-only kinds. These are projected in the browser from `KnowledgeGraph`. */
+export const GRAPH_VIEW_NODE_KINDS = [
+  'document',
+  'entity',
+  'relationship',
+  'evidence',
+] as const
+
+export type GraphViewNodeKind = (typeof GRAPH_VIEW_NODE_KINDS)[number]
+
+export type GraphViewVisibility = Record<GraphViewNodeKind, boolean>
+
+export interface GraphViewDocumentData {
+  kind: 'document'
+  documentId: string
+  filename: string
+  entityIds: string[]
+}
+
+export interface GraphViewEntityData {
+  kind: 'entity'
+  entityId: string
+  name: string
+  entityType: string
+  mentionCount: number
+  documentCount: number
+  documentIds: string[]
+}
+
+export interface GraphViewRelationshipData {
+  kind: 'relationship'
+  relationshipId: string
+  relation: string
+  sourceEntityId: string
+  targetEntityId: string
+  evidenceCount: number
+}
+
+export interface GraphViewEvidenceData {
+  kind: 'evidence'
+  evidence: GraphEvidence
+  relationshipId: string
+}
+
+export type GraphViewNodeData =
+  | GraphViewDocumentData
+  | GraphViewEntityData
+  | GraphViewRelationshipData
+  | GraphViewEvidenceData
+
+export interface GraphViewNode {
+  id: string
+  kind: GraphViewNodeKind
+  label: string
+  data: GraphViewNodeData
+}
+
+export type GraphViewEdgeKind =
+  | 'mentions'
+  | 'relation'
+  | 'supports'
+  | 'sourced-from'
+
+export interface GraphViewEdge {
+  id: string
+  source: string
+  target: string
+  kind: GraphViewEdgeKind
+}
+
+export interface GraphView {
+  nodes: GraphViewNode[]
+  edges: GraphViewEdge[]
+}

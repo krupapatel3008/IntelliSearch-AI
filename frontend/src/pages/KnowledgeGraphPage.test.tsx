@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -9,11 +9,30 @@ import type {
   GraphRebuildJob,
   KnowledgeGraph,
 } from '../types/graph'
+import { applyDraggedPosition, layoutKnowledgeGraph } from '../utils/knowledgeGraphLayout'
+import {
+  applyGraphVisibility,
+  buildKnowledgeGraphView,
+  DEFAULT_GRAPH_VISIBILITY,
+} from '../utils/knowledgeGraphView'
 import { KnowledgeGraphPage } from './KnowledgeGraphPage'
+
+const flowMocks = vi.hoisted(() => ({
+  zoomTo: vi.fn(),
+  fitView: vi.fn(),
+}))
 
 interface MockFlowNode {
   id: string
-  data: { label: string; entityType: string }
+  width?: number
+  position?: { x: number; y: number }
+  data: {
+    label: string
+    kind?: string
+    entityType?: string
+    highlighted?: boolean
+    dimmed?: boolean
+  }
 }
 
 interface MockFlowEdge {
@@ -25,13 +44,17 @@ vi.mock('@xyflow/react', () => ({
   ReactFlow: ({
     nodes,
     edges,
+    children,
     onNodeClick,
     onPaneClick,
+    onNodesChange,
   }: {
     nodes: MockFlowNode[]
     edges: MockFlowEdge[]
+    children?: React.ReactNode
     onNodeClick?: (event: unknown, node: MockFlowNode) => void
     onPaneClick?: () => void
+    onNodesChange?: (changes: unknown[]) => void
   }) => (
     <div data-testid="react-flow">
       <span data-testid="node-count">{nodes.length}</span>
@@ -40,6 +63,11 @@ vi.mock('@xyflow/react', () => ({
         <button
           key={node.id}
           type="button"
+          data-kind={node.data.kind}
+          data-highlighted={node.data.highlighted ? 'true' : 'false'}
+          data-dimmed={node.data.dimmed ? 'true' : 'false'}
+          data-width={node.width}
+          data-x={node.position?.x}
           onClick={(event) => onNodeClick?.(event, node)}
         >
           {node.data.label}
@@ -48,16 +76,34 @@ vi.mock('@xyflow/react', () => ({
       <button type="button" onClick={() => onPaneClick?.()}>
         Graph pane
       </button>
+      <button
+        type="button"
+        onClick={() =>
+          onNodesChange?.([
+            {
+              id: nodes[0]?.id,
+              type: 'position',
+              position: { x: 40, y: 50 },
+              dragging: false,
+            },
+          ])
+        }
+      >
+        Drag first node
+      </button>
+      {children}
     </div>
   ),
+  ReactFlowProvider: ({ children }: { children: React.ReactNode }) => children,
+  useReactFlow: () => flowMocks,
   BackgroundVariant: {
     Dots: 'dots',
   },
   Background: () => null,
   Controls: () => null,
-  MiniMap: () => null,
+  MiniMap: () => <div data-testid="minimap" />,
   Handle: () => null,
-  Position: { Top: 'top', Bottom: 'bottom' },
+  Position: { Top: 'top', Bottom: 'bottom', Left: 'left', Right: 'right' },
   MarkerType: { ArrowClosed: 'arrowclosed' },
 }))
 
@@ -305,7 +351,13 @@ beforeEach(() => {
     .mockResolvedValue(emptyGraph)
 
   mockedApi.rebuildKnowledgeGraph.mockReset()
+  flowMocks.zoomTo.mockReset()
+  flowMocks.fitView.mockReset()
 })
+
+function flow() {
+  return screen.getByTestId('react-flow')
+}
 
 describe('KnowledgeGraphPage', () => {
   it('renders the graph and shows relationships, evidence, and source links for a clicked node', async () => {
@@ -314,20 +366,28 @@ describe('KnowledgeGraphPage', () => {
     renderPage()
 
     expect(await screen.findByTestId('react-flow')).toBeInTheDocument()
-    expect(screen.getByTestId('node-count')).toHaveTextContent('3')
-    expect(screen.getByTestId('edge-count')).toHaveTextContent('1')
-    expect(screen.getByText('3 entities')).toBeInTheDocument()
-    expect(screen.getByText('1 relationships')).toBeInTheDocument()
+    expect(screen.getByTestId('node-count')).toHaveTextContent('6')
+    expect(screen.getByTestId('edge-count')).toHaveTextContent('7')
+    expect(screen.getByTestId('minimap')).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: '3 entities' })).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: '1 relationships' })).toBeInTheDocument()
     expect(mockedApi.getKnowledgeGraph).toHaveBeenCalledWith(undefined)
 
-    await user.click(screen.getByRole('button', { name: 'IntelliSearch AI' }))
+    await user.click(
+      within(flow()).getByRole('button', { name: 'IntelliSearch AI' }),
+    )
 
     expect(screen.getByRole('heading', { name: 'IntelliSearch AI' })).toBeInTheDocument()
     expect(screen.getByText('technology · 2 mentions')).toBeInTheDocument()
     expect(
       screen.getByText(/IntelliSearch AI uses FastAPI and ChromaDB\./),
     ).toBeInTheDocument()
-    expect(screen.getByText('uses')).toBeInTheDocument()
+    expect(
+      within(screen.getByRole('complementary', { name: 'Graph inspector' })).getByRole(
+        'button',
+        { name: 'uses' },
+      ),
+    ).toBeInTheDocument()
     const documentLinks = screen.getAllByRole('link', { name: 'notes.pdf' })
     expect(
       documentLinks.some(
@@ -360,7 +420,11 @@ describe('KnowledgeGraphPage', () => {
     })
     renderPage()
 
-    await user.click(await screen.findByRole('button', { name: 'Solo Concept' }))
+    await user.click(
+      within(await screen.findByTestId('react-flow')).getByRole('button', {
+        name: 'Solo Concept',
+      }),
+    )
     expect(
       screen.getByText(
         'No relationships involving this entity were extracted from the document text.',
@@ -574,7 +638,9 @@ describe('KnowledgeGraphPage', () => {
     renderPage()
 
     await user.click(
-      await screen.findByRole('button', { name: 'IntelliSearch AI' }),
+      within(await screen.findByTestId('react-flow')).getByRole('button', {
+        name: 'IntelliSearch AI',
+      }),
     )
     expect(
       screen.getByRole('heading', { name: 'Connected entities (2)' }),
@@ -632,5 +698,162 @@ describe('KnowledgeGraphPage', () => {
 
     expect(await screen.findByTestId('react-flow')).toBeInTheDocument()
     expect(mockedApi.getKnowledgeGraph).toHaveBeenLastCalledWith(undefined)
+  })
+
+  it('projects documents, relationships, and evidence and highlights their connections', async () => {
+    const user = userEvent.setup()
+    mockedApi.getKnowledgeGraph.mockResolvedValue(graphFixture)
+    renderPage()
+
+    const canvas = await screen.findByTestId('react-flow')
+    expect(within(canvas).getByRole('button', { name: 'notes.pdf' })).toHaveAttribute(
+      'data-kind',
+      'document',
+    )
+    expect(within(canvas).getByRole('button', { name: 'uses' })).toHaveAttribute(
+      'data-kind',
+      'relationship',
+    )
+    expect(
+      within(canvas).getByRole('button', { name: 'Page 1 · Chunk 3' }),
+    ).toHaveAttribute('data-kind', 'evidence')
+
+    await user.click(within(canvas).getByRole('button', { name: 'IntelliSearch AI' }))
+    expect(
+      within(canvas).getByRole('button', { name: 'notes.pdf' }),
+    ).toHaveAttribute('data-highlighted', 'true')
+    expect(within(canvas).getByRole('button', { name: 'uses' })).toHaveAttribute(
+      'data-highlighted',
+      'true',
+    )
+    expect(within(canvas).getByRole('button', { name: 'FastAPI' })).toHaveAttribute(
+      'data-dimmed',
+      'true',
+    )
+    expect(
+      within(canvas).getByRole('button', { name: 'Page 1 · Chunk 3' }),
+    ).toHaveAttribute('data-dimmed', 'true')
+
+    await user.click(within(canvas).getByRole('button', { name: 'notes.pdf' }))
+    const inspector = screen.getByRole('complementary', { name: 'Graph inspector' })
+    expect(within(inspector).getByRole('heading', { name: 'notes.pdf' })).toBeInTheDocument()
+    expect(within(inspector).getByRole('link', { name: 'Open document' })).toHaveAttribute(
+      'href',
+      '/documents/d1',
+    )
+    expect(within(inspector).getByRole('heading', { name: 'Shared entities (3)' })).toBeInTheDocument()
+
+    await user.click(within(canvas).getByRole('button', { name: 'uses' }))
+    expect(within(inspector).getByRole('heading', { name: 'uses' })).toBeInTheDocument()
+    expect(
+      within(inspector).getByText(/IntelliSearch AI uses FastAPI and ChromaDB\./),
+    ).toBeInTheDocument()
+
+    await user.click(within(canvas).getByRole('button', { name: 'Page 1 · Chunk 3' }))
+    expect(
+      within(inspector).getByRole('heading', { name: 'Page 1 · Chunk 3' }),
+    ).toBeInTheDocument()
+    expect(within(inspector).getByText('· Page 1')).toBeInTheDocument()
+    expect(within(inspector).getByText('· Chunk 3')).toBeInTheDocument()
+    expect(
+      within(inspector).getByRole('link', { name: 'notes.pdf' }),
+    ).toHaveAttribute('href', '/documents/d1?chunk=2')
+  })
+
+  it('filters node types and drives zoom, node size, fit, and reset', async () => {
+    const user = userEvent.setup()
+    mockedApi.getKnowledgeGraph.mockResolvedValue(graphFixture)
+    renderPage()
+
+    const canvas = await screen.findByTestId('react-flow')
+    const entity = within(canvas).getByRole('button', { name: 'IntelliSearch AI' })
+    expect(entity).toHaveAttribute('data-width', '124')
+
+    fireEvent.change(screen.getByLabelText('Zoom'), { target: { value: '25' } })
+    expect(flowMocks.zoomTo).toHaveBeenCalledWith(0.25)
+    fireEvent.change(screen.getByLabelText('Zoom'), { target: { value: '200' } })
+    expect(flowMocks.zoomTo).toHaveBeenCalledWith(2)
+
+    fireEvent.change(screen.getByLabelText('Node size'), { target: { value: '160' } })
+    await waitFor(() => {
+      expect(
+        within(flow()).getByRole('button', { name: 'IntelliSearch AI' }),
+      ).toHaveAttribute('data-width', '198')
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Fit to screen' }))
+    expect(flowMocks.fitView).toHaveBeenCalled()
+
+    const notes = within(flow()).getByRole('button', { name: 'notes.pdf' })
+    await user.click(screen.getByRole('button', { name: 'Drag first node' }))
+    await waitFor(() => {
+      expect(notes).toHaveAttribute('data-x', '40')
+    })
+    await user.click(screen.getByRole('button', { name: 'Reset graph view' }))
+    await waitFor(() => {
+      expect(
+        within(flow()).getByRole('button', { name: 'notes.pdf' }),
+      ).not.toHaveAttribute('data-x', '40')
+    })
+    expect(flowMocks.zoomTo).toHaveBeenCalledWith(1)
+    expect(
+      within(flow()).getByRole('button', { name: 'IntelliSearch AI' }),
+    ).toHaveAttribute('data-width', '124')
+
+    const typeFilters = screen.getByRole('group', { name: 'Filter by node type' })
+    await user.click(within(typeFilters).getByRole('button', { name: 'Evidence' }))
+    expect(screen.getByTestId('node-count')).toHaveTextContent('5')
+    expect(screen.getByTestId('edge-count')).toHaveTextContent('5')
+    expect(
+      within(flow()).queryByRole('button', { name: 'Page 1 · Chunk 3' }),
+    ).not.toBeInTheDocument()
+
+    for (const label of ['Documents', 'Entities', 'Relationships']) {
+      await user.click(within(typeFilters).getByRole('button', { name: label }))
+    }
+    expect(await screen.findByText('All node types are hidden')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Show all node types' }))
+    expect(screen.getByTestId('node-count')).toHaveTextContent('6')
+    expect(screen.getByTestId('edge-count')).toHaveTextContent('7')
+  })
+
+  it('builds a stable force layout and keeps dragged nodes pinned', () => {
+    const view = buildKnowledgeGraphView(graphFixture)
+    expect(view.nodes.map((node) => node.kind)).toEqual([
+      'document',
+      'entity',
+      'entity',
+      'entity',
+      'relationship',
+      'evidence',
+    ])
+    expect(view.edges).toHaveLength(7)
+    expect(view.nodes.find((node) => node.kind === 'evidence')?.label).toBe(
+      'Page 1 · Chunk 3',
+    )
+
+    const hidden = applyGraphVisibility(view, {
+      ...DEFAULT_GRAPH_VISIBILITY,
+      evidence: false,
+      document: false,
+    })
+    expect(hidden.nodes.every((node) => node.kind === 'entity' || node.kind === 'relationship')).toBe(true)
+    expect(hidden.edges.every((edge) => edge.kind === 'relation')).toBe(true)
+
+    const once = layoutKnowledgeGraph(view.nodes, view.edges, { nodeSize: 124 })
+    const twice = layoutKnowledgeGraph(view.nodes, view.edges, { nodeSize: 124 })
+    expect([...once.entries()]).toEqual([...twice.entries()])
+    for (const position of once.values()) {
+      expect(Number.isFinite(position.x)).toBe(true)
+      expect(Number.isFinite(position.y)).toBe(true)
+    }
+
+    const pinnedId = view.nodes[0].id
+    const pinned = applyDraggedPosition(once, pinnedId, { x: 5, y: 6 })
+    const relaid = layoutKnowledgeGraph(view.nodes, view.edges, {
+      nodeSize: 124,
+      pinned,
+    })
+    expect(relaid.get(pinnedId)).toEqual({ x: 5, y: 6 })
   })
 })
