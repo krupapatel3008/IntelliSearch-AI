@@ -19,43 +19,41 @@ locally with no paid API key; API keys, when used at all, stay on the server.
 
 ## Screenshots
 
-All screenshots below are genuine captures from the running application
-(React dev server on `http://localhost:5173` + FastAPI on
-`http://127.0.0.1:8000` + real local Ollama `llama3.2` + real ChromaDB index)
-taken during an isolated headless-Chromium end-to-end run on 2026-12-15. The
-uploaded test file was a clearly labeled fictional/synthetic PDF
-(`intellisearch-verify-atlas.pdf`) that was deleted after the run. Because the
-local database also contained the synthetic `project-atlas-sample.pdf` copy of
-the same text, each grounded answer cites both copies (two documents with
-identical content) — the Sources panel lists both.
+The following screenshots show the IntelliSearch AI application, including
+the dashboard, chat interface, document management, semantic search,
+document viewer, and web-search citations.
 
-### Dashboard — live backend, document/chunk counts, Ollama and web-search status
+### Dashboard — application overview and service status
 
 ![Dashboard](docs/screenshots/dashboard.png)
 
-### Settings — Ollama connection status, model check, web-search status
+### Chat — AI conversation interface
 
-![Settings](docs/screenshots/settings-ollama.png)
+![Chat](docs/screenshots/chat.png)
 
-### Documents — upload progress bar while indexing
+### Chat sources — cited web sources and source details
 
-![Upload progress](docs/screenshots/upload-progress.png)
+![Chat sources](docs/screenshots/chat-sources.png)
 
-### Chat (Documents mode) — grounded answer with numbered citation sources
+### Web-enabled answer — AI response with web citations
 
-![Chat sources panel](docs/screenshots/chat-sources.png)
+![Chat web answer](docs/screenshots/chat-web-answer.png)
 
-### Chat follow-up — answer grounded in page 1 with page-aware citations
+### Documents — document management
 
-![Chat follow-up sources](docs/screenshots/chat-followup-sources.png)
+![Documents](docs/screenshots/documents.png)
 
-### Document source viewer — indexed chunks with the cited excerpt highlighted
+### Document viewer — document content and source inspection
 
 ![Document viewer](docs/screenshots/document-viewer.png)
 
-### Semantic search — ranked by cosine similarity with score bars
+### Semantic search — ranked search results
 
 ![Semantic search](docs/screenshots/semantic-search.png)
+
+### Settings — Ollama and application configuration
+
+![Settings](docs/screenshots/settings-ollama.png)
 
 ---
 
@@ -72,14 +70,15 @@ identical content) — the Sources panel lists both.
 | **Document viewer** (`/documents/:id`) | Shows the exact extracted chunks stored in ChromaDB with page numbers/chunk order; `?chunk=N` highlights the cited excerpt ("Cited excerpt" badge); OCR badge when OCR was used and a link to filter the knowledge graph by this document. Note: the original uploaded file is removed after indexing; the extracted chunks remain searchable. |
 | **Documents page** (`/documents`) | Drag & drop upload with validation (PDF/TXT/DOCX/PNG/JPG), visible upload/indexing progress (`role="progressbar"`), status + OCR badges, metadata (pages, chunks), duplicate/unsupported/oversize handling, OCR error messages, delete (also removes vectors and graph data). |
 | **Settings** (`/settings`) | Appearance (light/dark/system), provider/model, **Ollama status** (server reachable, model installed) with **Test Connection** and copy-paste fix commands, **Web search status** (configured / not configured), RAG chunking/top-K preferences, backend status. API keys are never sent to or stored in the browser. |
-| **Web search mode** | Implemented with a Tavily provider behind a replaceable `SearchClient` interface, prompt-injection guards, `[n]` citations with clickable URLs, honest no-results answer. **Live Tavily retrieval was NOT verified here because no `TAVILY_API_KEY` is configured** — with no key the API returns a clear `503` ("Web search is not configured") and the UI shows "Not configured". No fake/mock search results are returned. |
+| **Web search mode** | Implemented with a Tavily provider behind a replaceable `SearchClient` interface, prompt-injection guards, `[n]` citations with clickable URLs, and honest no-results answers. **Tavily API key is configured in the current local environment (2026-12-20).** Successful live retrieval should be verified with an actual Web-mode search request. Missing configuration returns a clear `503`; no fake/mock search results are returned. |
 | **Streaming/error honesty** | Unknown/missing Ollama models are rejected by a preflight check with an `ollama pull <model>` hint (SSE `error`, no tokens, nothing saved). There is no silent fallback to paid cloud APIs; cloud providers are used only when explicitly selected and configured. |
 
 ### What is partially implemented / not verified (honest status)
 
 - **Web search live retrieval** — code, prompts, unit tests (mocked HTTP), 503
-  handling and UI status exist and pass; a real Tavily call could not be
-  verified because the environment has no `TAVILY_API_KEY`. Web mode never
+  handling and UI status exist and pass. The current local environment has a
+  configured `TAVILY_API_KEY` (2026-12-20), but successful live retrieval still
+  requires verification with an actual Web-mode search request. Web mode never
   returns fabricated results when unconfigured.
 - **Knowledge graph extraction is intentionally conservative** — it uses
   deterministic sentence/verb patterns over extracted text, not an LLM. It only
@@ -458,10 +457,12 @@ empty state, global empty state, error retry).
   viewport; the layout was changed from a large circle to a compact grid with
   `minZoom={0.2}` and validated by automated tests and DOM checks, but should
   be visually confirmed once in an open browser).
-- **Not verified live:** real Tavily web search (no `TAVILY_API_KEY` in this
-  environment). Earlier development phases exercised the web flow with a
-  temporary, clearly labeled local stub; no stub exists in the current code or
-  workflow and no mocked search results are ever returned by the app.
+- **Historical verification note (2026-12-15):** real Tavily web search was
+  not verified at that time because no `TAVILY_API_KEY` was configured.
+  The current local environment has the key configured (2026-12-20), but a
+  successful live request has not yet been documented. Earlier development
+  phases exercised the web flow with a temporary, clearly labeled local stub;
+  no stub exists in the current code or workflow.
 - **Data hygiene:** the verification PDFs/PNG and verification conversation
   were deleted after the run; other pre-existing documents/conversations in the
   local SQLite/Chroma data were not modified.
@@ -503,9 +504,10 @@ empty state, global empty state, error retry).
   queries by `user_id`, but there is no authentication/login; multi-user
   deployment would need auth, PostgreSQL, a worker queue, and a hosted vector
   store.
-- **Web search needs a real Tavily key** and its live retrieval was not
-  verified here (no key). Unconfigured Web mode returns a clear `503` and the
-  UI says "Not configured" — never fake results.
+- **Web search requires a valid Tavily API key.** The key is configured in
+  the current local environment (2026-12-20), but successful live retrieval
+  has not yet been verified. If the key is missing or configuration is not
+  loaded, Web mode returns a clear `503` rather than fake results.
 - **Knowledge graph is rule-based, not semantic/LLM extraction.** Only
   relationships whose sentence matches a supported verb/pattern between two
   detected entity mentions are stored, with the exact sentence as evidence.
@@ -607,7 +609,9 @@ AI Assistant/
 - **Frontend shows "Backend offline"** — ensure uvicorn runs on port 8000; check `http://127.0.0.1:8000/api/health`.
 - **Ollama not connected / model missing** — `brew install ollama`, `ollama serve`, `ollama pull llama3.2`, then **Test Connection** in Settings; `/api/health/ollama` returns `model_missing` or `server_unreachable` with the fix command.
 - **"OpenAI API key is not configured" (503)** — only if you explicitly select OpenAI in Settings; add `OPENAI_API_KEY` to `backend/.env` and restart, or switch back to Ollama.
-- **Web mode 503 "Web search is not configured"** — add `TAVILY_API_KEY` to `backend/.env` and restart; Chat and Documents modes do not need it.
+- **Web mode 503 "Web search is not configured"** — check that a valid
+  `TAVILY_API_KEY` is present in `backend/.env`, then restart the backend.
+  Chat and Documents modes do not need this key.
 - **Documents answer says it couldn't find enough information** — confirm the document is **Ready**, try wording that overlaps the document, or adjust Top-K / lower `RAG_MIN_SIMILARITY` in `backend/.env`; unrelated questions are refused by design.
 - **First upload is slow** — first run downloads `all-MiniLM-L6-v2` (~80 MB) into `~/.cache/huggingface`.
 - **Upload rejected (415 / 413 / 409)** — only PDF/TXT/DOCX/PNG/JPG, ≤ 20 MB,
