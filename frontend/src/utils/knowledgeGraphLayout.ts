@@ -31,6 +31,8 @@ const BASE_NODE_SIZE: Record<
   evidence: { width: 176, height: 76 },
 }
 
+const FORCE_LAYOUT_NODE_LIMIT = 300
+
 export function nodeDimensions(
   kind: GraphViewNodeKind,
   scale: number,
@@ -54,10 +56,112 @@ function hashString(value: string): number {
   return hash >>> 0
 }
 
+function layoutLargeGraph(
+  ordered: readonly LayoutNodeInput[],
+  connections: readonly { source: number; target: number }[],
+  spacing: number,
+  pinned: ReadonlyMap<string, LayoutPosition>,
+): Map<string, LayoutPosition> {
+  const adjacency = ordered.map(() => new Set<number>())
+  for (const { source, target } of connections) {
+    adjacency[source].add(target)
+    adjacency[target].add(source)
+  }
+
+  const seeds = ordered
+    .map((_, index) => index)
+    .sort(
+      (left, right) =>
+        adjacency[right].size - adjacency[left].size ||
+        ordered[left].id.localeCompare(ordered[right].id),
+    )
+  const visited = new Uint8Array(ordered.length)
+  const components: number[][][] = []
+
+  for (const seed of seeds) {
+    if (visited[seed]) continue
+    visited[seed] = 1
+    let frontier = [seed]
+    const layers: number[][] = []
+
+    while (frontier.length > 0) {
+      layers.push(frontier)
+      const next: number[] = []
+      for (const nodeIndex of frontier) {
+        const neighbors = [...adjacency[nodeIndex]].sort((a, b) => a - b)
+        for (const neighbor of neighbors) {
+          if (visited[neighbor]) continue
+          visited[neighbor] = 1
+          next.push(neighbor)
+        }
+      }
+      frontier = next
+    }
+    components.push(layers)
+  }
+
+  const columns = Math.ceil(Math.sqrt(components.length))
+  const rows = Math.ceil(components.length / columns)
+  const horizontalStep = spacing * 1.8
+  const verticalStep = spacing * 1.35
+  const gap = spacing * 2
+  const widths = Array.from({ length: columns }, () => 0)
+  const heights = Array.from({ length: rows }, () => 0)
+  const componentHeights = components.map((layers) =>
+    Math.max(
+      spacing * 2,
+      layers.reduce(
+        (largest, layer) => Math.max(largest, layer.length),
+        0,
+      ) * verticalStep,
+    ),
+  )
+
+  components.forEach((layers, index) => {
+    const width = Math.max(
+      spacing * 2,
+      (layers.length - 1) * horizontalStep + spacing * 2,
+    )
+    const column = index % columns
+    const row = Math.floor(index / columns)
+    widths[column] = Math.max(widths[column], width)
+    heights[row] = Math.max(heights[row], componentHeights[index])
+  })
+
+  const xOffsets = widths.map((_, index) =>
+    widths.slice(0, index).reduce((total, width) => total + width + gap, 0),
+  )
+  const yOffsets = heights.map((_, index) =>
+    heights.slice(0, index).reduce((total, height) => total + height + gap, 0),
+  )
+  const positions = new Map<string, LayoutPosition>()
+
+  components.forEach((layers, componentIndex) => {
+    const column = componentIndex % columns
+    const row = Math.floor(componentIndex / columns)
+    const componentHeight = componentHeights[componentIndex]
+    layers.forEach((layer, depth) => {
+      layer.forEach((nodeIndex, index) => {
+        const node = ordered[nodeIndex]
+        positions.set(
+          node.id,
+          pinned.get(node.id) ?? {
+            x: xOffsets[column] + spacing + depth * horizontalStep,
+            y:
+              yOffsets[row] +
+              componentHeight / 2 +
+              (index - (layer.length - 1) / 2) * verticalStep,
+          },
+        )
+      })
+    })
+  })
+  return positions
+}
+
 /**
- * Deterministic Fruchterman–Reingold layout. The same nodes, edges, size, and
- * pins always produce the same coordinates. Pinned positions are left exactly
- * where a drag placed them.
+ * Uses a deterministic force layout for small graphs and a linear-time,
+ * edge-driven layered layout for large graphs. Pinned positions remain fixed.
  */
 export function layoutKnowledgeGraph(
   nodes: readonly LayoutNodeInput[],
@@ -104,6 +208,10 @@ export function layoutKnowledgeGraph(
       (edge): edge is { source: number; target: number } =>
         edge.source !== undefined && edge.target !== undefined,
     )
+
+  if (count > FORCE_LAYOUT_NODE_LIMIT) {
+    return layoutLargeGraph(ordered, connections, spacing, pinned)
+  }
 
   for (let iteration = 0; iteration < iterations; iteration += 1) {
     for (const force of forces) {

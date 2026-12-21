@@ -2,10 +2,11 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.routes import chat, conversations, documents, graph, health, search, web
+from app.api.routes import auth, chat, conversations, documents, graph, health, search, web
 from app.core.config import get_settings
 from app.database.init_db import init_db
 from app.database.session import SessionLocal
@@ -66,6 +67,16 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_handler(
+        _: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        errors = [
+            {key: error[key] for key in ("type", "loc", "msg") if key in error}
+            for error in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": errors})
 
     @app.exception_handler(ConversationNotFoundError)
     async def conversation_not_found_handler(
@@ -169,6 +180,7 @@ def create_app() -> FastAPI:
         }
 
     app.include_router(health.router, prefix="/api")
+    app.include_router(auth.router, prefix="/api")
     app.include_router(conversations.router, prefix="/api")
     app.include_router(chat.router, prefix="/api")
     app.include_router(documents.router, prefix="/api")

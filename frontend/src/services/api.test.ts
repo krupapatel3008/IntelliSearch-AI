@@ -2,11 +2,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   ApiError,
+  claimLegacyData,
+  completePasswordReset,
   createConversation,
   deleteConversation,
   deleteDocument,
   documentFileUrl,
   getConversation,
+  getCsrfToken,
   getDocumentDetail,
   getGraphStatus,
   getKnowledgeGraph,
@@ -16,13 +19,19 @@ import {
   listDocuments,
   listOllamaModels,
   parseSseBlock,
+  register,
+  requestEmailOtp,
   rebuildKnowledgeGraph,
   regenerateChatMessage,
   renameConversation,
   saveWebSources,
   semanticSearch,
+  setCsrfToken,
   streamChatMessage,
+  updateProfile,
   uploadDocument,
+  verifyEmailOtp,
+  verifyPasswordResetOtp,
 } from './api'
 
 function mockFetch(
@@ -85,10 +94,193 @@ const assistantMessage = {
 }
 
 afterEach(() => {
+  setCsrfToken(null)
   vi.unstubAllGlobals()
 })
 
 describe('api client', () => {
+  it('sends email when registering or claiming a legacy account', async () => {
+    const fetchMock = mockFetch({
+      ok: true,
+      status: 201,
+      json: async () => ({
+        csrf_token: 'csrf-token',
+        expires_at: '2026-12-20T12:00:00Z',
+        user: {
+          id: 1,
+          username: 'researcher',
+          email: 'r@example.com',
+          email_verified: false,
+          created_at: '2026-01-02T00:00:00Z',
+        },
+      }),
+    })
+
+    await register('researcher', 'Secure-pass9', 'r@example.com')
+    await claimLegacyData(
+      'researcher',
+      'Secure-pass9',
+      'r@example.com',
+      'claim-secret-value',
+    )
+
+    for (const [, init] of fetchMock.mock.calls) {
+      const requestInit = init as RequestInit
+      expect(requestInit.credentials).toBe('include')
+      expect((requestInit.headers as Headers).get('Authorization')).toBeNull()
+    }
+    expect(JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string))
+      .toEqual({
+        username: 'researcher',
+        email: 'r@example.com',
+        password: 'Secure-pass9',
+      })
+    expect(JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string))
+      .toEqual({
+        username: 'researcher',
+        email: 'r@example.com',
+        password: 'Secure-pass9',
+        claim_secret: 'claim-secret-value',
+      })
+  })
+
+  it('uses public cookie-auth OTP endpoints without storing tokens', async () => {
+    const requestFetch = mockFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        message: 'If eligible, an email will be sent.',
+        cooldown_seconds: 60,
+        expires_in_seconds: 300,
+      }),
+    })
+    setCsrfToken('session-csrf-token')
+
+    await requestEmailOtp('r@example.com', 'passwordless_login')
+    expect(
+      ((requestFetch.mock.calls[0][1] as RequestInit).headers as Headers).get(
+        'X-CSRF-Token',
+      ),
+    ).toBeNull()
+    expect(requestFetch.mock.calls[0][0]).toBe('/api/auth/email-otp/request')
+
+    const verifyFetch = mockFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        csrf_token: 'csrf-token',
+        expires_at: '2026-12-20T12:00:00Z',
+        user: {
+          id: 1,
+          username: 'researcher',
+          email: 'r@example.com',
+          email_verified: true,
+          created_at: '2026-01-02T00:00:00Z',
+        },
+      }),
+    })
+    await verifyEmailOtp('r@example.com', 'passwordless_login', '123456')
+    expect(
+      JSON.parse((verifyFetch.mock.calls[0][1] as RequestInit).body as string),
+    ).toEqual({
+      email: 'r@example.com',
+      purpose: 'passwordless_login',
+      code: '123456',
+    })
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it('sends password-reset verification and completion payloads', async () => {
+    const fetchMock = mockFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        reset_token: 'short-lived-reset-grant',
+        expires_at: '2026-12-20T12:10:00Z',
+      }),
+    })
+    await verifyPasswordResetOtp('r@example.com', '123456')
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/api/auth/email-otp/password-reset/verify',
+    )
+
+    const completionFetch = mockFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({ message: 'Password updated.' }),
+    })
+    await completePasswordReset(
+      'r@example.com',
+      'short-lived-reset-grant',
+      'Secure-pass9',
+    )
+    expect(completionFetch.mock.calls[0][0]).toBe(
+      '/api/auth/email-otp/password-reset/complete',
+    )
+    expect(
+      JSON.parse(
+        (completionFetch.mock.calls[0][1] as RequestInit).body as string,
+      ),
+    ).toEqual({
+      email: 'r@example.com',
+      reset_token: 'short-lived-reset-grant',
+      password: 'Secure-pass9',
+    })
+  })
+
+  it('updates the authenticated profile and formats validation errors', async () => {
+    const fetchMock = mockFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        id: 8,
+        username: 'updated-user',
+        email: 'updated@example.com',
+        email_verified: false,
+        created_at: '2026-01-02T00:00:00Z',
+      }),
+    })
+
+    setCsrfToken('session-csrf-token')
+    await updateProfile('updated-user', 'updated@example.com')
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/auth/me')
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('PATCH')
+    expect(
+      ((fetchMock.mock.calls[0][1] as RequestInit).headers as Headers).get(
+        'X-CSRF-Token',
+      ),
+    ).toBe('session-csrf-token')
+    expect(JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string))
+      .toEqual({ username: 'updated-user', email: 'updated@example.com' })
+
+    mockFetch({
+      ok: false,
+      status: 422,
+      json: async () => ({
+        detail: [
+          { type: 'value_error', loc: ['body', 'email'], msg: 'Enter a valid email address.' },
+        ],
+      }),
+    })
+    await expect(updateProfile('updated-user', 'invalid')).rejects.toThrow(
+      'Enter a valid email address.',
+    )
+  })
+
+  it('loads the session-bound CSRF token from the authenticated session', async () => {
+    const fetchMock = mockFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({ csrf_token: 'session-csrf-token' }),
+    })
+
+    await expect(getCsrfToken()).resolves.toBe('session-csrf-token')
+    expect((fetchMock.mock.calls[0][1] as RequestInit).credentials).toBe(
+      'include',
+    )
+  })
+
   it('lists conversations from the backend', async () => {
     mockFetch({
       ok: true,
@@ -98,6 +290,22 @@ describe('api client', () => {
 
     const result = await listConversations()
     expect(result).toEqual([{ id: 'c1', title: 'Hello' }])
+  })
+
+  it('sends CSRF protection with mutations and never sends bearer tokens', async () => {
+    const fetchMock = mockFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: 'c1', title: 'New chat', messages: [] }),
+    })
+    setCsrfToken('test-csrf-token')
+
+    await createConversation()
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect((init.headers as Headers).get('X-CSRF-Token')).toBe('test-csrf-token')
+    expect((init.headers as Headers).get('Authorization')).toBeNull()
+    expect(init.credentials).toBe('include')
   })
 
   it('creates a conversation with an empty JSON body', async () => {
@@ -156,6 +364,7 @@ describe('parseSseBlock', () => {
 
 describe('streamChatMessage', () => {
   it('streams deltas and resolves with the final assistant message', async () => {
+    setCsrfToken('stream-csrf-token')
     const fetchMock = mockStreamFetch([
       sse('user_message', { message: userMessage }),
       'event: token\ndata: {"del',
@@ -191,6 +400,9 @@ describe('streamChatMessage', () => {
     expect((init.headers as Record<string, string>).Accept).toBe(
       'text/event-stream',
     )
+    expect(
+      (init.headers as Record<string, string>)['X-CSRF-Token'],
+    ).toBe('stream-csrf-token')
   })
 
   it('sends documents mode options for document-grounded chat', async () => {
@@ -531,6 +743,27 @@ describe('knowledge graph rebuild and web source api', () => {
     )
     expect(fetchMock.mock.calls[1][0]).toBe('/api/graph?document_id=d+1')
     expect(fetchMock.mock.calls[2][0]).toBe('/api/graph')
+  })
+
+  it('shares concurrent identical graph requests without caching results', async () => {
+    const fetchMock = mockFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        nodes: [],
+        edges: [],
+        documents: [],
+        stats: { entity_count: 0, relationship_count: 0, document_count: 0 },
+      }),
+    })
+
+    const first = getKnowledgeGraph()
+    const second = getKnowledgeGraph()
+    await Promise.all([first, second])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    await getKnowledgeGraph()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
   it('starts a graph rebuild for all or one document', async () => {

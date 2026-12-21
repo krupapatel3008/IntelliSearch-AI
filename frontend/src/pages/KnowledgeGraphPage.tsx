@@ -33,6 +33,7 @@ import {
 } from 'lucide-react'
 
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -104,6 +105,8 @@ const SOURCE_FILTERS: {
   { value: 'web', label: 'Web' },
 ]
 
+const MAX_MINIMAP_NODES = 500
+
 const NODE_KIND_LABELS: Record<GraphViewNodeKind, string> = {
   document: 'Documents',
   entity: 'Entities',
@@ -136,7 +139,10 @@ function nodeFrame(selected: boolean, data: VisualNodeData, shape: string) {
   return `flex h-full w-full flex-col items-center justify-center border-2 px-2 text-center ${shape} ${emphasis}`
 }
 
-function EntityNode({ data, selected }: NodeProps<VisualFlowNode>) {
+const EntityNode = memo(function EntityNode({
+  data,
+  selected,
+}: NodeProps<VisualFlowNode>) {
   const style =
     TYPE_STYLES[data.entityType.toLowerCase()] ??
     'border-slate-300 bg-white dark:border-slate-600 dark:bg-slate-900'
@@ -153,9 +159,12 @@ function EntityNode({ data, selected }: NodeProps<VisualFlowNode>) {
       <Handle type="source" position={Position.Right} className="!size-2 !border-2 !border-white !bg-indigo-500" />
     </div>
   )
-}
+})
 
-function DocumentNode({ data, selected }: NodeProps<VisualFlowNode>) {
+const DocumentNode = memo(function DocumentNode({
+  data,
+  selected,
+}: NodeProps<VisualFlowNode>) {
   return (
     <div
       className={`${nodeFrame(selected, data, 'rounded-xl')} border-emerald-300 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950`}
@@ -171,9 +180,12 @@ function DocumentNode({ data, selected }: NodeProps<VisualFlowNode>) {
       <Handle type="source" position={Position.Right} className="!size-2 !border-2 !border-white !bg-emerald-500" />
     </div>
   )
-}
+})
 
-function RelationshipNode({ data, selected }: NodeProps<VisualFlowNode>) {
+const RelationshipNode = memo(function RelationshipNode({
+  data,
+  selected,
+}: NodeProps<VisualFlowNode>) {
   return (
     <div
       className={`${nodeFrame(selected, data, 'rounded-full')} border-violet-300 bg-violet-50 dark:border-violet-800 dark:bg-violet-950`}
@@ -188,9 +200,12 @@ function RelationshipNode({ data, selected }: NodeProps<VisualFlowNode>) {
       <Handle type="source" position={Position.Right} className="!size-2 !border-2 !border-white !bg-violet-500" />
     </div>
   )
-}
+})
 
-function EvidenceNode({ data, selected }: NodeProps<VisualFlowNode>) {
+const EvidenceNode = memo(function EvidenceNode({
+  data,
+  selected,
+}: NodeProps<VisualFlowNode>) {
   return (
     <div
       className={`${nodeFrame(selected, data, 'rounded-lg')} border-dashed border-amber-300 bg-amber-50 dark:border-amber-700 dark:bg-amber-950`}
@@ -206,7 +221,7 @@ function EvidenceNode({ data, selected }: NodeProps<VisualFlowNode>) {
       <Handle type="source" position={Position.Right} className="!size-2 !border-2 !border-white !bg-amber-500" />
     </div>
   )
-}
+})
 
 const nodeTypes = {
   document: DocumentNode,
@@ -289,7 +304,7 @@ function EvidenceQuote({ evidence }: { evidence: GraphEvidence }) {
   )
 }
 
-function GraphCanvas({
+const GraphCanvas = memo(function GraphCanvas({
   nodes,
   edges,
   nodeScalePercent,
@@ -328,9 +343,9 @@ function GraphCanvas({
       />
     </ReactFlowProvider>
   )
-}
+})
 
-function GraphCanvasSurface({
+const GraphCanvasSurface = memo(function GraphCanvasSurface({
   nodes,
   edges,
   nodeScalePercent,
@@ -451,6 +466,7 @@ function GraphCanvasSurface({
       <ReactFlow
         nodes={nodes}
         edges={edges}
+        onlyRenderVisibleElements={nodes.length > MAX_MINIMAP_NODES}
         nodeTypes={nodeTypes}
         onNodeClick={(_event, node) => onNodeClick(node.id)}
         onPaneClick={onPaneClick}
@@ -475,23 +491,32 @@ function GraphCanvasSurface({
           size={1.2}
           color="#94a3b8"
         />
-        <MiniMap
-          pannable
-          zoomable
-          nodeStrokeWidth={3}
-          position="bottom-right"
-          className="!rounded-lg !border !border-slate-200 dark:!border-slate-700"
-          nodeColor={(node) => {
-            if (node.type === 'document') return '#10b981'
-            if (node.type === 'relationship') return '#8b5cf6'
-            if (node.type === 'evidence') return '#f59e0b'
-            return '#6366f1'
-          }}
-        />
+        {nodes.length <= MAX_MINIMAP_NODES ? (
+          <MiniMap
+            pannable
+            zoomable
+            nodeStrokeWidth={3}
+            position="bottom-right"
+            className="!rounded-lg !border !border-slate-200 dark:!border-slate-700"
+            nodeColor={(node) => {
+              if (node.type === 'document') return '#10b981'
+              if (node.type === 'relationship') return '#8b5cf6'
+              if (node.type === 'evidence') return '#f59e0b'
+              return '#6366f1'
+            }}
+          />
+        ) : (
+          <div
+            role="status"
+            className="absolute bottom-3 right-3 z-10 rounded-lg border border-slate-200 bg-white/90 px-2.5 py-1.5 text-[10px] text-slate-500 dark:border-slate-700 dark:bg-slate-900/90"
+          >
+            Minimap hidden for large graph
+          </div>
+        )}
       </ReactFlow>
     </div>
   )
-}
+})
 
 export function KnowledgeGraphPage() {
   const [searchParams, setSearchParams] = useSearchParams()
@@ -560,14 +585,6 @@ export function KnowledgeGraphPage() {
         if (cancelled) return
         setGraph(data)
         setDocuments(data.documents)
-        setSelectedNodeId((current) => {
-          if (!current) return null
-          return buildKnowledgeGraphView(data).nodes.some(
-            (node) => node.id === current,
-          )
-            ? current
-            : null
-        })
       })
       .catch((err: unknown) => {
         if (cancelled) return
@@ -661,6 +678,20 @@ export function KnowledgeGraphPage() {
     () => (graph ? buildKnowledgeGraphView(graph) : EMPTY_GRAPH_VIEW),
     [graph],
   )
+  const viewNodeById = useMemo(
+    () => new Map(fullView.nodes.map((node) => [node.id, node])),
+    [fullView],
+  )
+  const entityById = useMemo(
+    () => new Map((graph?.nodes ?? []).map((node) => [node.id, node])),
+    [graph],
+  )
+  useEffect(() => {
+    if (selectedNodeId && !viewNodeById.has(selectedNodeId)) {
+      setSelectedNodeId(null)
+    }
+  }, [selectedNodeId, viewNodeById])
+
   const visibleView = useMemo(
     () => applyGraphVisibility(fullView, visibility),
     [fullView, visibility],
@@ -722,6 +753,14 @@ export function KnowledgeGraphPage() {
       const touches =
         edge.source === selectedNodeId || edge.target === selectedNodeId
       const dimmed = hasSelection && !touches
+      const color =
+        edge.kind === 'mentions'
+          ? '#10b981'
+          : edge.kind === 'relation'
+            ? '#8b5cf6'
+            : edge.kind === 'supports'
+              ? '#f59e0b'
+              : '#64748b'
       return {
         id: edge.id,
         source: edge.source,
@@ -730,12 +769,12 @@ export function KnowledgeGraphPage() {
         animated: touches,
         markerEnd: {
           type: MarkerType.ArrowClosed,
-          color: dimmed ? '#cbd5e1' : '#818cf8',
+          color: dimmed ? '#cbd5e1' : color,
         },
         style: {
-          stroke: dimmed ? '#cbd5e1' : '#818cf8',
-          strokeWidth: touches ? 2.75 : 1.5,
-          opacity: dimmed ? 0.2 : 0.85,
+          stroke: dimmed ? '#cbd5e1' : color,
+          strokeWidth: touches ? 3 : 2,
+          opacity: dimmed ? 0.16 : 0.95,
         },
       }
     })
@@ -762,41 +801,45 @@ export function KnowledgeGraphPage() {
     [layout],
   )
 
-  function handleNodeScale(value: number) {
+  const handleNodeScale = useCallback((value: number) => {
     const next = Math.min(160, Math.max(70, value))
     setDragPositions(null)
     setNodeScalePercent(next)
-  }
+  }, [])
 
-  function handleResetLayout() {
+  const handleResetLayout = useCallback(() => {
     pinnedRef.current = new Map()
     setDragPositions(null)
     setNodeScalePercent(100)
     setLayoutVersion((version) => version + 1)
-  }
+  }, [])
 
-  function toggleNodeKind(kind: GraphViewNodeKind) {
+  const toggleNodeKind = useCallback((kind: GraphViewNodeKind) => {
     setDragPositions(null)
     setVisibility((current) => ({ ...current, [kind]: !current[kind] }))
-  }
+  }, [])
 
-  function showAllNodeTypes() {
+  const showAllNodeTypes = useCallback(() => {
     setDragPositions(null)
     setVisibility(DEFAULT_GRAPH_VISIBILITY)
-  }
+  }, [])
+
+  const handlePaneClick = useCallback(() => {
+    setSelectedNodeId(null)
+  }, [])
 
   const nodeNames = useMemo(
     () => new Map((graph?.nodes ?? []).map((node) => [node.id, node.name])),
     [graph],
   )
 
-  const selectedViewNode =
-    fullView.nodes.find((node) => node.id === selectedNodeId) ?? null
+  const selectedViewNode = selectedNodeId
+    ? (viewNodeById.get(selectedNodeId) ?? null)
+    : null
   const selectedNodeData = selectedViewNode?.data
   const selectedEntity =
     selectedNodeData?.kind === 'entity'
-      ? (graph?.nodes.find((node) => node.id === selectedNodeData.entityId) ??
-        null)
+      ? (entityById.get(selectedNodeData.entityId) ?? null)
       : null
 
   const selectedRelationships = useMemo(
@@ -1272,7 +1315,7 @@ export function KnowledgeGraphPage() {
                 onNodeScalePercent={handleNodeScale}
                 onResetLayout={handleResetLayout}
                 onNodeClick={setSelectedNodeId}
-                onPaneClick={() => setSelectedNodeId(null)}
+                onPaneClick={handlePaneClick}
                 onNodesChange={handleNodesChange}
                 showHiddenMessage={allTypesHidden}
                 onShowAllTypes={showAllNodeTypes}

@@ -42,9 +42,13 @@ export function buildKnowledgeGraphView(graph: KnowledgeGraph): GraphView {
   )
 
   const referencedDocumentIds = new Set<string>()
+  const entityIdsByDocument = new Map<string, string[]>()
   for (const entity of entities) {
     for (const documentId of entity.document_ids) {
       referencedDocumentIds.add(documentId)
+      const documentEntityIds = entityIdsByDocument.get(documentId) ?? []
+      documentEntityIds.push(entity.id)
+      entityIdsByDocument.set(documentId, documentEntityIds)
     }
   }
 
@@ -58,9 +62,13 @@ export function buildKnowledgeGraphView(graph: KnowledgeGraph): GraphView {
         left.id.localeCompare(right.id),
     )
 
+  const evidenceByDocument = new Map<string, GraphEvidence>()
   for (const relationship of relationships) {
     for (const evidence of relationship.evidence) {
       referencedDocumentIds.add(evidence.document_id)
+      if (!evidenceByDocument.has(evidence.document_id)) {
+        evidenceByDocument.set(evidence.document_id, evidence)
+      }
     }
   }
 
@@ -68,9 +76,7 @@ export function buildKnowledgeGraphView(graph: KnowledgeGraph): GraphView {
     .map((documentId) => {
       const filename =
         filenameById.get(documentId) ??
-        relationships
-          .flatMap((relationship) => relationship.evidence)
-          .find((item) => item.document_id === documentId)?.document_name ??
+        evidenceByDocument.get(documentId)?.document_name ??
         'Unknown document'
       return {
         id: `document:${documentId}`,
@@ -80,9 +86,7 @@ export function buildKnowledgeGraphView(graph: KnowledgeGraph): GraphView {
           kind: 'document' as const,
           documentId,
           filename,
-          entityIds: entities
-            .filter((entity) => entity.document_ids.includes(documentId))
-            .map((entity) => entity.id),
+          entityIds: entityIdsByDocument.get(documentId) ?? [],
         },
       }
     })

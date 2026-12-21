@@ -16,12 +16,17 @@ from app.models.graph import (
     GraphRelationship,
 )
 from app.models.user import User
-from app.services import graph_service
+from app.services import graph_rebuild_service, graph_service
 from app.services.document_processing import IndexedChunk
+from app.services.email_service import get_email_sender
 from app.services.embedding_service import get_embedding_service
 from app.services.graph_service import extract_graph
 from app.services.vector_store import get_vector_store
-from tests.conftest import FakeEmbedder, FakeVectorStore
+from tests.conftest import (
+    FakeEmbedder,
+    FakeVectorStore,
+    register_and_verify,
+)
 from tests.test_documents_api import upload
 
 
@@ -142,6 +147,137 @@ def test_extract_graph_does_not_fabricate_unclear_relationships():
     names = {entity.name for entity in result.entities.values()}
     assert {"Project Atlas", "Civic Labs"} <= names
     assert result.relationships == []
+
+
+def test_extract_graph_connects_rag_concepts_only_with_evidence():
+    result = extract_graph(
+        [
+            IndexedChunk(
+                0,
+                1,
+                "RAG uses embeddings, vector databases, document chunking, "
+                "retrieval, and semantic search. "
+                "Vector databases store embeddings. "
+                "The vector database is central to this pipeline.\n\n"
+                "It enables semantic search. "
+                "LLMs and semantic search are mentioned together.",
+            )
+        ]
+    )
+
+    names = {entity.name for entity in result.entities.values()}
+    assert {
+        "RAG",
+        "Embeddings",
+        "Vector database",
+        "Document chunking",
+        "Retrieval",
+        "Semantic search",
+        "LLM",
+    } <= names
+
+    edges = {
+        (
+            result.entities[relationship.source].name,
+            result.entities[relationship.target].name,
+            relationship.relation,
+        ): relationship
+        for relationship in result.relationships
+    }
+    assert ("RAG", "Embeddings", "uses") in edges
+    assert ("RAG", "Vector database", "uses") in edges
+    assert ("Vector database", "Embeddings", "stores") in edges
+    assert ("Vector database", "Semantic search", "enables") in edges
+    assert ("LLM", "Semantic search", "related to") not in edges
+
+    cross_sentence = edges[("Vector database", "Semantic search", "enables")]
+    assert (
+        "The vector database is central to this pipeline."
+        in cross_sentence.sentence
+    )
+    assert "It enables semantic search." in cross_sentence.sentence
+    assert cross_sentence.chunk_index == 0
+    assert cross_sentence.page_number == 1
+
+
+def test_rag_concept_relationships_persist_and_return_with_evidence(client):
+    content = (
+        b"RAG uses embeddings, vector databases, document chunking, "
+        b"retrieval, and semantic search. "
+        b"Vector databases store embeddings. "
+        b"The vector database is central to this pipeline.\n\n"
+        b"It enables semantic search. "
+        b"LLMs and semantic search are mentioned together."
+    )
+    response = upload(client, "rag-notes.txt", content, "text/plain")
+    assert response.status_code == 201, response.text
+    document_id = response.json()["id"]
+
+    graph_response = client.get(
+        "/api/graph",
+        params={"document_id": document_id},
+    )
+    assert graph_response.status_code == 200, graph_response.text
+    body = graph_response.json()
+    node_name_by_id = {node["id"]: node["name"] for node in body["nodes"]}
+    edges = {
+        (
+            node_name_by_id[edge["source"]],
+            node_name_by_id[edge["target"]],
+            edge["relation"],
+        ): edge
+        for edge in body["edges"]
+    }
+
+    for relation in (
+        ("RAG", "Embeddings", "uses"),
+        ("Vector database", "Embeddings", "stores"),
+        ("Vector database", "Semantic search", "enables"),
+    ):
+        assert relation in edges
+        evidence = edges[relation]["evidence"][0]
+        assert evidence["document_id"] == document_id
+        assert evidence["document_name"] == "rag-notes.txt"
+        assert evidence["sentence"]
+
+    evidence = edges[("Vector database", "Semantic search", "enables")][
+        "evidence"
+    ][0]
+    assert (
+        "The vector database is central to this pipeline."
+        in evidence["sentence"]
+    )
+    assert "It enables semantic search." in evidence["sentence"]
+    assert body["stats"]["relationship_count"] == len(body["edges"])
+
+
+def test_graph_api_limits_materialized_evidence_without_dropping_relationships(
+    client, monkeypatch
+):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "graph_max_evidence_per_relationship", 1)
+
+    document_ids = []
+    for index in range(3):
+        response = upload(
+            client,
+            f"evidence-{index}.txt",
+            b"RAG uses embeddings." + (b" " * index),
+            "text/plain",
+        )
+        assert response.status_code == 201, response.text
+        document_ids.append(response.json()["id"])
+
+    response = client.get("/api/graph")
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["stats"]["relationship_count"] == 1
+    assert len(body["edges"]) == 1
+    assert body["edges"][0]["evidence_count"] == 3
+    assert len(body["edges"][0]["evidence"]) == 1
+    assert body["stats"]["document_count"] == 3
+    assert {node["name"] for node in body["nodes"]} == {"RAG", "Embeddings"}
 
 
 def test_extract_graph_handles_insufficient_information():
@@ -416,7 +552,9 @@ def test_graph_and_document_are_isolated_per_user(client, db_engine):
         assert len(user_ids) == 1
 
 
-def test_graph_persists_across_database_restart(tmp_path, monkeypatch):
+def test_graph_persists_across_database_restart(
+    tmp_path, monkeypatch, fake_email_sender
+):
     db_path = tmp_path / "persist.db"
     engine = create_engine(
         f"sqlite:///{db_path}",
@@ -444,8 +582,20 @@ def test_graph_persists_across_database_restart(tmp_path, monkeypatch):
     app.dependency_overrides[get_session_factory] = lambda: first_session_factory
     app.dependency_overrides[get_embedding_service] = lambda: embedder
     app.dependency_overrides[get_vector_store] = lambda: vector_store
+    app.dependency_overrides[get_email_sender] = lambda: fake_email_sender
     try:
         first_client = TestClient(app)
+        registration = register_and_verify(
+            first_client,
+            fake_email_sender,
+            username="graph-owner",
+            email="graph-owner@example.com",
+        )
+        assert registration.status_code == 200, registration.text
+        token = registration.cookies.get("intellisearch_access_token")
+        assert token
+        csrf_token = registration.json()["csrf_token"]
+        first_client.headers.update({"X-CSRF-Token": csrf_token})
         response = upload(
             first_client,
             "knowledge.txt",
@@ -483,7 +633,11 @@ def test_graph_persists_across_database_restart(tmp_path, monkeypatch):
     app.dependency_overrides[get_embedding_service] = lambda: embedder
     app.dependency_overrides[get_vector_store] = lambda: vector_store
     try:
-        restarted_client = TestClient(app)
+        restarted_client = TestClient(
+            app,
+            cookies={"intellisearch_access_token": token},
+            headers={"X-CSRF-Token": csrf_token},
+        )
         response = restarted_client.get(
             "/api/graph", params={"document_id": document_id}
         )
@@ -543,6 +697,204 @@ def test_reindexing_document_graph_does_not_create_duplicates(
 
     after = client.get("/api/graph").json()
     assert after["stats"] == before["stats"]
+
+
+def _run_document_graph_rebuild(
+    *,
+    db_engine,
+    document_id: str,
+    fake_embedder,
+    fake_vector_store,
+    monkeypatch,
+    force: bool = True,
+):
+    session_factory = sessionmaker(
+        bind=db_engine, autoflush=False, expire_on_commit=False
+    )
+    with session_factory() as db:
+        document = db.get(Document, document_id)
+        assert document is not None
+        job, targets = graph_rebuild_service.prepare_rebuild(
+            db,
+            user_id=document.user_id,
+            document_id=document_id,
+            force=force,
+        )
+        assert targets == [(document_id, document.filename)]
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "graph_enabled", True)
+    graph_rebuild_service.run_rebuild_job(
+        job,
+        targets,
+        user_id=job.user_id,
+        session_factory=session_factory,
+        embedder=fake_embedder,
+        vector_store=fake_vector_store,
+        settings=settings,
+    )
+    return job
+
+
+def test_failed_graph_rebuild_preserves_existing_document_contribution(
+    client,
+    db_engine,
+    fake_embedder,
+    fake_vector_store,
+    monkeypatch,
+):
+    response = upload(
+        client,
+        "retry-safe.txt",
+        b"RAG uses embeddings.",
+        "text/plain",
+    )
+    assert response.status_code == 201, response.text
+    document_id = response.json()["id"]
+    before = client.get(
+        "/api/graph", params={"document_id": document_id}
+    ).json()
+
+    def fail_chunk_load(vector_store, *, document_id, user_id):
+        raise graph_rebuild_service.GraphRebuildError(
+            "Synthetic rebuild failure."
+        )
+
+    monkeypatch.setattr(
+        graph_rebuild_service,
+        "_load_chunks_from_vector_store",
+        fail_chunk_load,
+    )
+    job = _run_document_graph_rebuild(
+        db_engine=db_engine,
+        document_id=document_id,
+        fake_embedder=fake_embedder,
+        fake_vector_store=fake_vector_store,
+        monkeypatch=monkeypatch,
+    )
+
+    after = client.get(
+        "/api/graph", params={"document_id": document_id}
+    ).json()
+    assert after == before
+    assert job.status == "failed"
+    assert job.failed == 1
+    assert job.errors[0]["error"] == "Synthetic rebuild failure."
+    status = client.get("/api/graph/status").json()
+    document_status = next(
+        item for item in status["documents"] if item["id"] == document_id
+    )
+    assert document_status["graph_status"] == "failed"
+    assert document_status["graph_error"] == "Synthetic rebuild failure."
+
+
+def test_successful_graph_rebuild_replaces_only_target_document_and_is_idempotent(
+    client,
+    db_engine,
+    fake_embedder,
+    fake_vector_store,
+    monkeypatch,
+):
+    target_response = upload(
+        client,
+        "target.txt",
+        b"RAG uses embeddings.",
+        "text/plain",
+    )
+    other_response = upload(
+        client,
+        "other.txt",
+        b"RAG uses embeddings. RAG uses vector databases.",
+        "text/plain",
+    )
+    assert target_response.status_code == 201, target_response.text
+    assert other_response.status_code == 201, other_response.text
+    target_id = target_response.json()["id"]
+    other_id = other_response.json()["id"]
+    other_graph_before = client.get(
+        "/api/graph", params={"document_id": other_id}
+    ).json()
+
+    fake_vector_store.chunks[f"{target_id}:0"]["document"] = (
+        "RAG enables retrieval."
+    )
+    first_job = _run_document_graph_rebuild(
+        db_engine=db_engine,
+        document_id=target_id,
+        fake_embedder=fake_embedder,
+        fake_vector_store=fake_vector_store,
+        monkeypatch=monkeypatch,
+    )
+    assert first_job.status == "completed"
+    assert first_job.succeeded == 1
+
+    target_graph = client.get(
+        "/api/graph", params={"document_id": target_id}
+    ).json()
+    assert {
+        (edge["relation"], edge["evidence"][0]["sentence"])
+        for edge in target_graph["edges"]
+    } == {("enables", "RAG enables retrieval.")}
+    assert client.get(
+        "/api/graph", params={"document_id": other_id}
+    ).json() == other_graph_before
+
+    global_graph = client.get("/api/graph").json()
+    shared_edge = next(
+        edge
+        for edge in global_graph["edges"]
+        if edge["relation"] == "uses"
+        and any(item["document_id"] == other_id for item in edge["evidence"])
+    )
+    assert {item["document_id"] for item in shared_edge["evidence"]} == {
+        other_id
+    }
+
+    def semantic_signature(graph):
+        names_by_id = {node["id"]: node["name"] for node in graph["nodes"]}
+        nodes = sorted(
+            (
+                node["name"],
+                node["entity_type"],
+                node["mention_count"],
+                node["document_count"],
+                tuple(sorted(node["document_ids"])),
+            )
+            for node in graph["nodes"]
+        )
+        edges = sorted(
+            (
+                names_by_id[edge["source"]],
+                names_by_id[edge["target"]],
+                edge["relation"],
+                tuple(
+                    sorted(
+                        (
+                            item["document_id"],
+                            item["chunk_index"],
+                            item["sentence"],
+                        )
+                        for item in edge["evidence"]
+                    )
+                ),
+            )
+            for edge in graph["edges"]
+        )
+        return graph["stats"], nodes, edges
+
+    signature_before_retry = semantic_signature(global_graph)
+    second_job = _run_document_graph_rebuild(
+        db_engine=db_engine,
+        document_id=target_id,
+        fake_embedder=fake_embedder,
+        fake_vector_store=fake_vector_store,
+        monkeypatch=monkeypatch,
+    )
+    assert second_job.status == "completed"
+    assert (
+        semantic_signature(client.get("/api/graph").json())
+        == signature_before_retry
+    )
 
 
 def test_document_with_insufficient_information_yields_empty_graph(client):

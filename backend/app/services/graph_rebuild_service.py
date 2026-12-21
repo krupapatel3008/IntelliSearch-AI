@@ -349,15 +349,6 @@ def _mark_graph_failed(
 ) -> None:
     try:
         with session_factory() as db:
-            try:
-                graph_service.delete_document_graph(
-                    db, document_id=document_id, user_id=user_id, commit=False
-                )
-            except Exception:
-                logger.exception(
-                    "Could not remove stale graph data for document %s", document_id
-                )
-                db.rollback()
             document = db.get(Document, document_id)
             if document is None:
                 return

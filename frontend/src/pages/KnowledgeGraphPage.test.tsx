@@ -38,6 +38,10 @@ interface MockFlowNode {
 interface MockFlowEdge {
   id: string
   label?: string
+  style?: {
+    stroke?: string
+    strokeWidth?: number
+  }
 }
 
 vi.mock('@xyflow/react', () => ({
@@ -45,6 +49,7 @@ vi.mock('@xyflow/react', () => ({
     nodes,
     edges,
     children,
+    onlyRenderVisibleElements,
     onNodeClick,
     onPaneClick,
     onNodesChange,
@@ -52,13 +57,25 @@ vi.mock('@xyflow/react', () => ({
     nodes: MockFlowNode[]
     edges: MockFlowEdge[]
     children?: React.ReactNode
+    onlyRenderVisibleElements?: boolean
     onNodeClick?: (event: unknown, node: MockFlowNode) => void
     onPaneClick?: () => void
     onNodesChange?: (changes: unknown[]) => void
   }) => (
-    <div data-testid="react-flow">
+    <div
+      data-testid="react-flow"
+      data-virtualized={onlyRenderVisibleElements ? 'true' : 'false'}
+    >
       <span data-testid="node-count">{nodes.length}</span>
       <span data-testid="edge-count">{edges.length}</span>
+      {edges.map((edge) => (
+        <span
+          key={edge.id}
+          data-testid="graph-edge"
+          data-stroke={edge.style?.stroke}
+          data-stroke-width={edge.style?.strokeWidth}
+        />
+      ))}
       {nodes.map((node) => (
         <button
           key={node.id}
@@ -173,6 +190,71 @@ const emptyGraph: KnowledgeGraph = {
   edges: [],
   documents: [],
   stats: { entity_count: 0, relationship_count: 0, document_count: 0 },
+}
+
+const ragGraph: KnowledgeGraph = {
+  nodes: [
+    {
+      id: 'rag',
+      name: 'RAG',
+      entity_type: 'technology',
+      mention_count: 1,
+      document_count: 1,
+      document_ids: ['rag-doc'],
+    },
+    {
+      id: 'embeddings',
+      name: 'Embeddings',
+      entity_type: 'concept',
+      mention_count: 1,
+      document_count: 1,
+      document_ids: ['rag-doc'],
+    },
+    {
+      id: 'vector-db',
+      name: 'Vector database',
+      entity_type: 'technology',
+      mention_count: 1,
+      document_count: 1,
+      document_ids: ['rag-doc'],
+    },
+  ],
+  edges: [
+    {
+      id: 'rag-uses-embeddings',
+      source: 'rag',
+      target: 'embeddings',
+      relation: 'uses',
+      evidence_count: 1,
+      evidence: [
+        {
+          document_id: 'rag-doc',
+          document_name: 'rag-notes.txt',
+          chunk_index: 0,
+          page: null,
+          sentence: 'RAG uses embeddings.',
+        },
+      ],
+    },
+    {
+      id: 'vector-db-stores-embeddings',
+      source: 'vector-db',
+      target: 'embeddings',
+      relation: 'stores',
+      evidence_count: 1,
+      evidence: [
+        {
+          document_id: 'rag-doc',
+          document_name: 'rag-notes.txt',
+          chunk_index: 1,
+          page: null,
+          sentence: 'Vector databases store embeddings.',
+        },
+      ],
+    },
+  ],
+  documents: [{ id: 'rag-doc', filename: 'rag-notes.txt' }],
+  stats: { entity_count: 3, relationship_count: 2, document_count: 1 },
 }
 
 const runningJob: GraphRebuildJob = {
@@ -360,6 +442,77 @@ function flow() {
 }
 
 describe('KnowledgeGraphPage', () => {
+  it('keeps large graphs complete while virtualizing visible nodes and edges', async () => {
+    const documentIds = Array.from({ length: 30 }, (_, index) => `d${index}`)
+    const largeGraph: KnowledgeGraph = {
+      nodes: Array.from({ length: 180 }, (_, index) => ({
+        id: `e${index}`,
+        name: `Concept ${index}`,
+        entity_type: 'concept',
+        mention_count: 1,
+        document_count: 1,
+        document_ids: [documentIds[index % documentIds.length]],
+      })),
+      edges: Array.from({ length: 110 }, (_, index) => ({
+        id: `r${index}`,
+        source: `e${index % 180}`,
+        target: `e${(index + 1) % 180}`,
+        relation: 'uses',
+        evidence_count: 2,
+        evidence: [0, 1].map((evidenceIndex) => ({
+          document_id: documentIds[index % documentIds.length],
+          document_name: `Document ${index % documentIds.length}`,
+          chunk_index: evidenceIndex,
+          page: null,
+          sentence: `Synthetic source evidence ${index}-${evidenceIndex}.`,
+        })),
+      })),
+      documents: documentIds.map((id, index) => ({
+        id,
+        filename: `Document ${index}`,
+      })),
+      stats: {
+        entity_count: 180,
+        relationship_count: 110,
+        document_count: documentIds.length,
+      },
+    }
+    mockedApi.getKnowledgeGraph.mockResolvedValue(largeGraph)
+    renderPage()
+
+    expect(await screen.findByRole('button', { name: 'Concept 0' })).toBeInTheDocument()
+    expect(screen.getByTestId('node-count')).toHaveTextContent('540')
+    expect(screen.getByTestId('edge-count')).toHaveTextContent('840')
+    expect(flow()).toHaveAttribute('data-virtualized', 'true')
+    expect(screen.queryByTestId('minimap')).not.toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Minimap hidden for large graph',
+    )
+  })
+
+  it('renders connected RAG concepts with relationship and evidence nodes', async () => {
+    mockedApi.getKnowledgeGraph.mockResolvedValue(ragGraph)
+    renderPage()
+
+    expect(await screen.findByRole('button', { name: 'RAG' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Embeddings' })).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Vector database' }),
+    ).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'uses' })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: 'stores' })).toHaveLength(1)
+    expect(
+      screen.getByRole('button', { name: 'Excerpt · Chunk 1' }),
+    ).toBeInTheDocument()
+    expect(screen.getByTestId('node-count')).toHaveTextContent('8')
+    expect(screen.getByTestId('edge-count')).toHaveTextContent('11')
+    const edgeColors = screen
+      .getAllByTestId('graph-edge')
+      .map((edge) => edge.getAttribute('data-stroke'))
+    expect(edgeColors).toContain('#10b981')
+    expect(edgeColors).toContain('#8b5cf6')
+    expect(edgeColors).toContain('#f59e0b')
+  })
   it('renders the graph and shows relationships, evidence, and source links for a clicked node', async () => {
     const user = userEvent.setup()
     mockedApi.getKnowledgeGraph.mockResolvedValue(graphFixture)

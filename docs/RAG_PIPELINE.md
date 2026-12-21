@@ -42,7 +42,7 @@ flowchart TD
 | No extractable text | `process_document` | Empty chunk list fails the document with "No readable text could be extracted from this file." If OCR ran and produced nothing readable, the message says OCR ran but recognized no text |
 | Embedding | `services/embedding_service.py` | Lazy-loaded `sentence-transformers` model (`all-MiniLM-L6-v2` by default), `normalize_embeddings=True`, batch size `EMBEDDING_BATCH_SIZE` (default 32), 384-dimensional vectors |
 | Indexing | `services/vector_store.py` | Deletes any existing vectors for the `document_id`, then adds `ids = "{document_id}:{chunk_index}"`, chunk text, embeddings (batched by 500), and metadata (`user_id`, `document_id`, `filename`, `page` or `-1`, `chunk_index`) to Chroma collection `intellisearch_chunks` (cosine) |
-| Knowledge graph | `services/graph_service.py` | When `GRAPH_ENABLED=true`, deterministically extracts entities/relationships from the indexed chunk text and replaces that document's graph evidence/mentions (best-effort: graph failure is logged and never fails the document) |
+| Knowledge graph | `services/graph_service.py` | When `GRAPH_ENABLED=true`, deterministically extracts known technical concepts and named entities, then links them only through explicit relation patterns or a single unambiguous nearby pronoun reference. Each edge stores its source sentence(s); co-occurrence alone does not create a relationship. Existing graph evidence/mentions for that document are replaced (best-effort: graph failure is logged and never fails the document) |
 | Completion | `process_document` | Sets `status = "ready"`, `page_count` (PDFs; `1` for images), `chunk_count`, `ocr_used`, `ocr_page_count`, clears `error_message`, deletes staged file in `finally` |
 | Failure | `process_document` | Deletes partial vectors and graph rows, sets `status = "failed"`, `chunk_count = 0`, `ocr_used = false`, `ocr_page_count = 0`, and a user-safe `error_message`; staged file still deleted. Startup recovery marks previously `processing` docs as failed with a "please upload again" message |
 
@@ -180,9 +180,11 @@ Web mode reuses the same safety and citation conventions without ChromaDB:
   synthetic scan `AI` was read as `Al`). Empty-text PDF pages without embedded
   images still fail as unreadable rather than being guessed.
 - Knowledge graph extraction is deterministic pattern/rule-based over English
-  prose (capitalized entities + anchored verb patterns) — it is not an LLM
-  extractor and does not infer implicit relationships; documents with no
-  matching entities/patterns yield an empty graph and an explicit empty state.
+  prose, including common RAG concepts and explicit relation verbs. It is not
+  an LLM extractor: it does not infer links from co-occurrence, resolve
+  ambiguous pronouns, or understand arbitrary paraphrases. Documents without
+  recognized entities and supported relation patterns yield an empty graph or
+  isolated entity nodes.
 - Citations are the numbered excerpts included in the prompt; the backend does
   not verify inline `[n]` markers against the answer text.
 - Background indexing runs in-process and does not survive a backend restart
@@ -200,7 +202,7 @@ Automated coverage lives in:
 - `backend/tests/test_vector_store.py` — real ChromaDB filtering and persistence
 - `backend/tests/test_integration_workflows.py` — upload → cited answer → deletion workflow
 - `backend/tests/test_ocr.py` — OCR detection/fallback, scanned-PDF page OCR, PNG/JPG OCR, OCR errors, end-to-end OCR → chunk → embed → Chroma → RAG retrieval, PDF text fast path untouched
-- `backend/tests/test_knowledge_graph.py` — extraction accuracy, deduplication, persistence, filtering, insufficient-information handling, re-indexing, document deletion cleanup
+- `backend/tests/test_knowledge_graph.py` — extraction accuracy (including RAG concepts and evidence-backed cross-sentence links), deduplication, API persistence, filtering, insufficient-information handling, re-indexing, document deletion cleanup
 
 Run all backend tests from `backend/`:
 

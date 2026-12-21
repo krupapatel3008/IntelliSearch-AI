@@ -17,6 +17,13 @@ backend/*.db
 backend/*.sqlite3
 backend/chroma_data/
 backend/uploads/
+backend/originals/
+backups/
+**/backups/
+*.backup
+*.bak
+*backup*.tar.gz
+*backup*.zip
 
 # Node
 node_modules/

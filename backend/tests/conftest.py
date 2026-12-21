@@ -1,3 +1,7 @@
+import os
+
+os.environ["INTELLISEARCH_TESTING"] = "1"
+
 import math
 import re
 import zlib
@@ -14,7 +18,10 @@ from app.core.config import get_settings
 from app.database.base import Base
 from app.database.session import get_db, get_session_factory
 from app.main import app
+from app.models.user import User
+from app.services.auth_service import create_auth_token, create_csrf_token
 from app.services.embedding_service import get_embedding_service
+from app.services.email_service import EmailDeliveryError, get_email_sender
 from app.services.vector_store import (
     VectorSearchResult,
     get_vector_store,
@@ -135,6 +142,47 @@ class FakeVectorStore:
         return results
 
 
+class FakeEmailSender:
+    def __init__(self) -> None:
+        self.messages: list[tuple[str, str, str]] = []
+        self.fail_delivery = False
+
+    def send_email(self, recipient: str, subject: str, body: str) -> None:
+        if self.fail_delivery:
+            raise EmailDeliveryError("Simulated email delivery failure")
+        self.messages.append((recipient, subject, body))
+
+
+def register_and_verify(client, email_sender, *, username: str, email: str):
+    registration = client.post(
+        "/api/auth/register",
+        json={
+            "username": username,
+            "email": email,
+            "password": "Secure-pass9",
+        },
+    )
+    if registration.status_code != 202:
+        return registration
+    match = re.search(
+        r"Your code is ([0-9]{6})",
+        email_sender.messages[-1][2],
+    )
+    if match is None:
+        raise AssertionError("The mock email sender did not receive an OTP.")
+    verified = client.post(
+        "/api/auth/email-otp/verify",
+        json={
+            "email": email,
+            "purpose": "signup_verification",
+            "code": match.group(1),
+        },
+    )
+    if verified.status_code == 200:
+        client.headers["X-CSRF-Token"] = verified.json()["csrf_token"]
+    return verified
+
+
 @pytest.fixture()
 def db_engine():
     engine = create_engine(
@@ -159,10 +207,16 @@ def fake_vector_store() -> FakeVectorStore:
 
 
 @pytest.fixture()
+def fake_email_sender() -> FakeEmailSender:
+    return FakeEmailSender()
+
+
+@pytest.fixture()
 def client(
     db_engine,
     fake_embedder,
     fake_vector_store,
+    fake_email_sender,
     tmp_path,
     monkeypatch,
 ) -> Generator[TestClient, None, None]:
@@ -186,6 +240,17 @@ def client(
     app.dependency_overrides[get_session_factory] = lambda: TestingSessionLocal
     app.dependency_overrides[get_embedding_service] = lambda: fake_embedder
     app.dependency_overrides[get_vector_store] = lambda: fake_vector_store
-    test_client = TestClient(app)
+    app.dependency_overrides[get_email_sender] = lambda: fake_email_sender
+    with TestingSessionLocal() as db:
+        user = User(username="test-user")
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        token, _, session_id = create_auth_token(db, user)
+    csrf_token = create_csrf_token(session_id)
+    test_client = TestClient(app, headers={"X-CSRF-Token": csrf_token})
+    test_client.cookies.set(
+        "intellisearch_access_token", token, path="/api"
+    )
     yield test_client
     app.dependency_overrides.clear()

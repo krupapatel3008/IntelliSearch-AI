@@ -338,8 +338,61 @@ _ENTITY_SPAN_RE = re.compile(
     rf"(?<![A-Za-z0-9]){CAP_TOKEN}(?:\s+(?:{CONNECTOR_TOKEN}\s+)?{CAP_TOKEN})*"
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n+")
 _BULLET_PREFIX_RE = re.compile(r"^(?:[-–—*•]+|\d+[.)])\s*")
 _TOKEN_SANITY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.'’\-&]*$")
+_ANAPHORA_SUBJECT_RE = re.compile(
+    r"^\s*(?:(?:this\s+(?:system|approach|method|process)|the\s+system)|"
+    r"it|this|that)\b",
+    re.IGNORECASE,
+)
+
+CONCEPT_ENTITY_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (
+        re.compile(
+            r"\b(?:retrieval[\s-]+augmented[\s-]+generation|rag)\b",
+            re.IGNORECASE,
+        ),
+        "RAG",
+        "technology",
+    ),
+    (
+        re.compile(
+            r"\b(?:vector\s+(?:databases?|stores?|dbs?))\b",
+            re.IGNORECASE,
+        ),
+        "Vector database",
+        "technology",
+    ),
+    (
+        re.compile(r"\b(?:vector\s+)?embeddings?\b", re.IGNORECASE),
+        "Embeddings",
+        "concept",
+    ),
+    (
+        re.compile(r"\b(?:document\s+)?chunk(?:s|ing)?\b", re.IGNORECASE),
+        "Document chunking",
+        "concept",
+    ),
+    (
+        re.compile(r"\bsemantic\s+search(?:es)?\b", re.IGNORECASE),
+        "Semantic search",
+        "concept",
+    ),
+    (
+        re.compile(r"\b(?:retrieval|retrievers?)\b", re.IGNORECASE),
+        "Retrieval",
+        "concept",
+    ),
+    (
+        re.compile(
+            r"\b(?:large\s+language\s+models?|language\s+models?|llms?)\b",
+            re.IGNORECASE,
+        ),
+        "LLM",
+        "technology",
+    ),
+)
 
 _AUX = r"(?:(?:is|was|are|were|has been|have been|will be)\s+)?"
 RELATION_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -364,10 +417,17 @@ RELATION_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"interacts with|works with|works at|works for|reports to|partners with|"
         r"partnered with|collaborates with|belongs to|consists of|runs on|"
         r"operates on|includes|contains|offers|provides|enables|supports|uses|use|"
-        r"utilizes|utilises|leverages|stores|saves|persists|extracts|processes|"
-        r"generates|indexes|embeds|retrieves|powers|serves|protects|monitors|"
+        r"utilizes|utilises|leverages|stores|store|stored|saves|persists|extracts|processes|"
+        r"generates|indexes|embeds|retrieves|retrieve|retrieved|powers|serves|protects|monitors|"
         r"tracks|owns|founded|leads|manages|maintains|acquired|builds|develops|"
-        r"creates|writes|implements|designs|launches|releases|publishes)\b",
+        r"creates|writes|implements|designs|launches|releases|publishes|requires|"
+        r"require|needs|need|improves|improve|enhances|boosts|increases|"
+        r"relates to|associated with|related to|linked to|combines)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b{_AUX}(?:stored|used|retrieved|represented|indexed|created|generated)\s+"
+        r"(?:in|by|from|for|to|with)\b",
         re.IGNORECASE,
     ),
 )
@@ -420,6 +480,15 @@ def _split_sentences(text: str) -> list[str]:
         if cleaned:
             sentences.append(cleaned)
     return sentences
+
+
+def _split_paragraphs(text: str) -> list[list[str]]:
+    paragraphs: list[list[str]] = []
+    for part in _PARAGRAPH_SPLIT_RE.split(text):
+        sentences = _split_sentences(part)
+        if sentences:
+            paragraphs.append(sentences)
+    return paragraphs
 
 
 def _clean_candidate(raw: str) -> tuple[str, str] | None:
@@ -633,14 +702,96 @@ def _relation_label(connector: str) -> str | None:
     label = label.strip(" .,;:")
     if not label or len(label) > 60:
         return None
-    return label
+    return {
+        "associated with": "related to",
+        "linked to": "related to",
+        "relates to": "related to",
+        "improve": "improves",
+        "enhances": "improves",
+        "boosts": "improves",
+        "increases": "improves",
+        "includes": "contains",
+        "comprises": "contains",
+        "consists of": "contains",
+        "requires": "depends on",
+        "require": "depends on",
+        "needs": "depends on",
+        "need": "depends on",
+        "relies on": "depends on",
+        "use": "uses",
+        "used to": "uses",
+        "used for": "uses",
+        "utilizes": "uses",
+        "utilises": "uses",
+        "leverages": "uses",
+        "store": "stores",
+        "stored in": "stores",
+        "retrieve": "retrieves",
+        "retrieved from": "retrieves",
+    }.get(label, label)
+
+
+def _anaphora_evidence(
+    previous_sentence: str,
+    sentence: str,
+    antecedent: str,
+) -> str:
+    current = sentence.strip()
+    if len(current) >= EVIDENCE_MAX_CHARS:
+        return current[:EVIDENCE_MAX_CHARS]
+
+    remaining = EVIDENCE_MAX_CHARS - len(current) - 1
+    previous = previous_sentence.strip()
+    match = re.search(re.escape(antecedent), previous, flags=re.IGNORECASE)
+    if len(previous) > remaining and match is not None:
+        start = min(match.start(), max(0, len(previous) - remaining))
+        previous = previous[start : start + remaining]
+    else:
+        previous = previous[:remaining]
+    return f"{previous} {current}".strip()
 
 
 def _sentence_mentions(
     sentence: str, mid_caps: set[str]
 ) -> list[dict[str, str | int]]:
+    concept_candidates: list[dict[str, str | int]] = []
+    for pattern, name, entity_type in CONCEPT_ENTITY_PATTERNS:
+        for match in pattern.finditer(sentence):
+            concept_candidates.append(
+                {
+                    "name": name,
+                    "normalized": _normalize_name(name),
+                    "entity_type": entity_type,
+                    "start": match.start(),
+                    "end": match.end(),
+                }
+            )
+
     mentions: list[dict[str, str | int]] = []
+    occupied_spans: list[tuple[int, int]] = []
+    for candidate in sorted(
+        concept_candidates,
+        key=lambda item: (
+            int(item["start"]),
+            -(int(item["end"]) - int(item["start"])),
+        ),
+    ):
+        start = int(candidate["start"])
+        end = int(candidate["end"])
+        if any(
+            start < other_end and end > other_start
+            for other_start, other_end in occupied_spans
+        ):
+            continue
+        occupied_spans.append((start, end))
+        mentions.append(candidate)
+
     for match in _ENTITY_SPAN_RE.finditer(sentence):
+        if any(
+            match.start() < end and match.end() > start
+            for start, end in occupied_spans
+        ):
+            continue
         raw = match.group(0)
         cleaned = _clean_candidate(raw)
         if cleaned is None:
@@ -657,6 +808,7 @@ def _sentence_mentions(
             {
                 "name": name,
                 "normalized": normalized,
+                "entity_type": _classify_entity(name, normalized),
                 "start": start,
                 "end": match.end(),
             }
@@ -666,94 +818,136 @@ def _sentence_mentions(
 
 
 def extract_graph(chunks: Sequence[ChunkLike]) -> GraphExtraction:
-    """Extract entities and verb-supported relationships from real chunk text."""
-    chunk_sentences: list[tuple[int, int | None, list[str]]] = []
+    """Extract explicit, evidence-backed relationships from chunk text."""
+    chunk_paragraphs: list[tuple[int, int | None, list[list[str]]]] = []
     mid_sentence_caps: set[str] = set()
 
     for chunk in chunks:
-        sentences = _split_sentences(chunk.content)
-        chunk_sentences.append((chunk.chunk_index, chunk.page_number, sentences))
-        for sentence in sentences:
-            for match in _CAP_TOKEN_RE.finditer(sentence):
-                if match.start() > 0:
-                    token = _strip_possessive(match.group(0))
-                    mid_sentence_caps.add(token.casefold())
+        paragraphs = _split_paragraphs(chunk.content)
+        chunk_paragraphs.append((chunk.chunk_index, chunk.page_number, paragraphs))
+        for paragraph in paragraphs:
+            for sentence in paragraph:
+                for match in _CAP_TOKEN_RE.finditer(sentence):
+                    if match.start() > 0:
+                        token = _strip_possessive(match.group(0))
+                        mid_sentence_caps.add(token.casefold())
 
     entities: dict[str, ExtractedEntity] = {}
     mentions: dict[str, dict[int, int | None]] = {}
     relationships: dict[tuple[str, str, str, int, str], ExtractedRelationship] = {}
 
-    for chunk_index, page_number, sentences in chunk_sentences:
-        for sentence in sentences:
-            sentence_mentions = _sentence_mentions(sentence, mid_sentence_caps)
-            for mention in sentence_mentions:
-                normalized = str(mention["normalized"])
-                name = str(mention["name"])
-                if normalized not in entities:
-                    entities[normalized] = ExtractedEntity(
-                        name=name,
-                        normalized_name=normalized,
-                        entity_type=_classify_entity(name, normalized),
-                    )
-                per_chunk = mentions.setdefault(normalized, {})
-                if chunk_index not in per_chunk:
-                    per_chunk[chunk_index] = page_number
-
-            evidence_sentence = sentence[:EVIDENCE_MAX_CHARS].strip()
-            active_source: str | None = None
-            active_relation: str | None = None
-
-            for left, right in zip(sentence_mentions, sentence_mentions[1:]):
-                left_norm = str(left["normalized"])
-                right_norm = str(right["normalized"])
-
-                if left_norm == right_norm:
-                    active_source = None
-                    active_relation = None
-                    continue
-
-                connector = sentence[int(left["end"]) : int(right["start"])]
-                relation = _relation_label(connector)
-
-                if relation is not None:
-                    active_source = left_norm
-                    active_relation = relation
-                elif active_source is not None and active_relation is not None:
-                    is_list_connector = bool(
-                        re.fullmatch(
-                            r"\s*(?:,\s*|\s+(?:and|or)\s+|,\s*(?:and|or)\s*)",
-                            connector,
-                            flags=re.IGNORECASE,
+    for chunk_index, page_number, paragraphs in chunk_paragraphs:
+        previous_sentence: str | None = None
+        previous_entity: str | None = None
+        for paragraph in paragraphs:
+            for sentence in paragraph:
+                sentence_mentions = _sentence_mentions(sentence, mid_sentence_caps)
+                for mention in sentence_mentions:
+                    normalized = str(mention["normalized"])
+                    name = str(mention["name"])
+                    if normalized not in entities:
+                        entities[normalized] = ExtractedEntity(
+                            name=name,
+                            normalized_name=normalized,
+                            entity_type=str(mention["entity_type"]),
                         )
-                    )
-                    if is_list_connector and left_norm != active_source:
-                        relation = active_relation
-                    else:
+                    per_chunk = mentions.setdefault(normalized, {})
+                    if chunk_index not in per_chunk:
+                        per_chunk[chunk_index] = page_number
+
+                anaphora_match = _ANAPHORA_SUBJECT_RE.match(sentence)
+                relation_mentions = sentence_mentions
+                context_sentence = sentence
+                if (
+                    anaphora_match is not None
+                    and previous_entity is not None
+                    and sentence_mentions
+                ):
+                    relation_mentions = [
+                        {
+                            "name": entities[previous_entity].name,
+                            "normalized": previous_entity,
+                            "entity_type": entities[previous_entity].entity_type,
+                            "start": 0,
+                            "end": anaphora_match.end(),
+                        },
+                        *sentence_mentions,
+                    ]
+                    if previous_sentence is not None:
+                        context_sentence = _anaphora_evidence(
+                            previous_sentence,
+                            sentence,
+                            entities[previous_entity].name,
+                        )
+                evidence_sentence = context_sentence[:EVIDENCE_MAX_CHARS].strip()
+                active_source: str | None = None
+                active_relation: str | None = None
+
+                for left, right in zip(
+                    relation_mentions, relation_mentions[1:]
+                ):
+                    left_norm = str(left["normalized"])
+                    right_norm = str(right["normalized"])
+
+                    if left_norm == right_norm:
                         active_source = None
                         active_relation = None
+                        continue
 
-                if relation is None:
-                    continue
+                    connector = sentence[int(left["end"]) : int(right["start"])]
+                    relation = _relation_label(connector)
 
-                source_norm = active_source or left_norm
-                key = (
-                    source_norm,
-                    right_norm,
-                    relation,
-                    chunk_index,
-                    evidence_sentence,
+                    if relation is not None:
+                        active_source = left_norm
+                        active_relation = relation
+                    elif active_source is not None and active_relation is not None:
+                        is_list_connector = bool(
+                            re.fullmatch(
+                                r"\s*(?:,\s*|\s+(?:and|or)\s+|,\s*(?:and|or)\s*)",
+                                connector,
+                                flags=re.IGNORECASE,
+                            )
+                        )
+                        if is_list_connector and left_norm != active_source:
+                            relation = active_relation
+                        else:
+                            active_source = None
+                            active_relation = None
+
+                    if relation is None:
+                        continue
+
+                    source_norm = active_source or left_norm
+                    key = (
+                        source_norm,
+                        right_norm,
+                        relation,
+                        chunk_index,
+                        evidence_sentence,
+                    )
+                    if key in relationships:
+                        continue
+
+                    relationships[key] = ExtractedRelationship(
+                        source=source_norm,
+                        target=right_norm,
+                        relation=relation,
+                        chunk_index=chunk_index,
+                        page_number=page_number,
+                        sentence=evidence_sentence,
+                    )
+
+                resolved_entities = {
+                    str(mention["normalized"]) for mention in sentence_mentions
+                }
+                if anaphora_match is not None and previous_entity is not None:
+                    resolved_entities.add(previous_entity)
+                previous_entity = (
+                    next(iter(resolved_entities))
+                    if len(resolved_entities) == 1
+                    else None
                 )
-                if key in relationships:
-                    continue
-
-                relationships[key] = ExtractedRelationship(
-                    source=source_norm,
-                    target=right_norm,
-                    relation=relation,
-                    chunk_index=chunk_index,
-                    page_number=page_number,
-                    sentence=evidence_sentence,
-                )
+                previous_sentence = sentence
 
     return GraphExtraction(
         entities=entities,
@@ -1109,22 +1303,72 @@ def get_knowledge_graph(
         )
     node_ids = {str(node["id"]) for node in nodes}
 
+    evidence_filters = [GraphRelationship.user_id == user_id]
+    if restricted_doc_ids is not None:
+        evidence_filters.append(GraphEvidence.document_id.in_(restricted_doc_ids))
+    if node_ids and len(node_ids) <= 5_000:
+        evidence_filters.extend(
+            [
+                GraphRelationship.source_entity_id.in_(node_ids),
+                GraphRelationship.target_entity_id.in_(node_ids),
+            ]
+        )
+
+    evidence_document_ids = set()
+    has_evidence_scope = bool(node_ids) and (
+        restricted_doc_ids is None or bool(restricted_doc_ids)
+    )
+    if has_evidence_scope:
+        evidence_document_ids = set(
+            db.scalars(
+                select(GraphEvidence.document_id)
+                .join(
+                    GraphRelationship,
+                    GraphRelationship.id == GraphEvidence.relationship_id,
+                )
+                .where(*evidence_filters)
+                .distinct()
+            )
+        )
+
     evidence_rows = []
-    if restricted_doc_ids is None or restricted_doc_ids:
-        evidence_stmt = (
-            select(GraphEvidence, GraphRelationship)
+    if has_evidence_scope:
+        ranked_evidence = (
+            select(
+                GraphEvidence.id.label("evidence_id"),
+                func.count(GraphEvidence.id)
+                .over(partition_by=GraphEvidence.relationship_id)
+                .label("evidence_count"),
+                func.row_number()
+                .over(
+                    partition_by=GraphEvidence.relationship_id,
+                    order_by=(
+                        GraphEvidence.document_id,
+                        GraphEvidence.chunk_index,
+                        GraphEvidence.id,
+                    ),
+                )
+                .label("evidence_rank"),
+            )
             .join(
                 GraphRelationship,
                 GraphRelationship.id == GraphEvidence.relationship_id,
             )
-            .where(GraphRelationship.user_id == user_id)
+            .where(*evidence_filters)
+            .subquery()
         )
-        if restricted_doc_ids is not None:
-            evidence_stmt = evidence_stmt.where(
-                GraphEvidence.document_id.in_(restricted_doc_ids)
-            )
         evidence_rows = db.execute(
-            evidence_stmt.order_by(
+            select(GraphEvidence, GraphRelationship, ranked_evidence.c.evidence_count)
+            .join(
+                ranked_evidence,
+                ranked_evidence.c.evidence_id == GraphEvidence.id,
+            )
+            .join(
+                GraphRelationship,
+                GraphRelationship.id == GraphEvidence.relationship_id,
+            )
+            .where(ranked_evidence.c.evidence_rank <= max_evidence)
+            .order_by(
                 GraphEvidence.document_id,
                 GraphEvidence.chunk_index,
                 GraphEvidence.id,
@@ -1133,9 +1377,11 @@ def get_knowledge_graph(
 
     evidence_by_relationship: dict[str, list[GraphEvidence]] = defaultdict(list)
     relationship_by_id: dict[str, GraphRelationship] = {}
-    for evidence, relationship in evidence_rows:
+    evidence_count_by_relationship: dict[str, int] = {}
+    for evidence, relationship, evidence_count in evidence_rows:
         relationship_by_id[relationship.id] = relationship
         evidence_by_relationship[relationship.id].append(evidence)
+        evidence_count_by_relationship[relationship.id] = int(evidence_count)
 
     visible_doc_ids: set[str] = set()
     for node in nodes:
@@ -1171,20 +1417,19 @@ def get_knowledge_graph(
                     "sentence": item.sentence,
                 }
             )
-        for item in evidence_items:
-            visible_doc_ids.add(item.document_id)
         edges.append(
             {
                 "id": relationship.id,
                 "source": relationship.source_entity_id,
                 "target": relationship.target_entity_id,
                 "relation": relationship.relation,
-                "evidence_count": len(evidence_items),
+                "evidence_count": evidence_count_by_relationship[relationship_id],
                 "evidence": evidence_payload,
             }
         )
 
     edges.sort(key=lambda edge: (str(edge["relation"]), str(edge["id"])))
+    visible_doc_ids.update(evidence_document_ids)
     visible_doc_ids = {
         doc_id for doc_id in visible_doc_ids if doc_id in document_meta
     }

@@ -19,6 +19,13 @@ import type {
 import type { SemanticSearchResponse } from '../types/search'
 import type { ChatMode } from '../types/settings'
 import type {
+  AuthSessionResponse,
+  AuthUser,
+  EmailOtpPurpose,
+  EmailOtpRequestResponse,
+  PasswordResetVerificationResponse,
+} from '../types/auth'
+import type {
   WebSourceCandidate,
   WebSourceSaveResponse,
 } from '../types/web'
@@ -26,6 +33,21 @@ import type {
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? ''
 const REQUEST_TIMEOUT_MS = 8_000
 const UPLOAD_TIMEOUT_MS = 120_000
+let csrfToken: string | null = null
+const graphRequestsInFlight = new Map<string, Promise<KnowledgeGraph>>()
+const AUTH_EXPIRED_EVENT = 'intellisearch:auth-expired'
+const PUBLIC_AUTH_PATH =
+  /^\/api\/auth\/(?:login|register|claim-legacy|email-otp\/(?:request|verify|password-reset\/(?:verify|complete)))$/
+
+export function setCsrfToken(token: string | null): void {
+  csrfToken = token
+}
+
+function notifyAuthenticationExpired(path: string, status: number): void {
+  if (status === 401 && !PUBLIC_AUTH_PATH.test(path)) {
+    window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT))
+  }
+}
 
 export class ApiError extends Error {
   status: number
@@ -46,7 +68,24 @@ async function extractErrorMessage(
     const body: unknown = await response.json()
     if (body && typeof body === 'object' && 'detail' in body) {
       const detail = (body as { detail: unknown }).detail
-      message = typeof detail === 'string' ? detail : JSON.stringify(detail)
+      if (typeof detail === 'string') {
+        message = detail
+      } else if (Array.isArray(detail)) {
+        const messages = detail.flatMap((entry) => {
+          if (
+            entry &&
+            typeof entry === 'object' &&
+            'msg' in entry &&
+            typeof entry.msg === 'string'
+          ) {
+            return [entry.msg]
+          }
+          return []
+        })
+        message = messages.length > 0 ? messages.join(' ') : JSON.stringify(detail)
+      } else {
+        message = JSON.stringify(detail)
+      }
     }
   } catch {
     // Response body was not JSON; keep the default message.
@@ -71,14 +110,25 @@ async function request<T>(
     ) {
       headers.set('Content-Type', 'application/json')
     }
+    const method = (init?.method ?? 'GET').toUpperCase()
+    const isPublicAuthRequest = PUBLIC_AUTH_PATH.test(path)
+    if (
+      csrfToken &&
+      !isPublicAuthRequest &&
+      !['GET', 'HEAD', 'OPTIONS'].includes(method)
+    ) {
+      headers.set('X-CSRF-Token', csrfToken)
+    }
 
     const response = await fetch(`${API_BASE_URL}${path}`, {
       ...init,
       headers,
+      credentials: init?.credentials ?? 'include',
       signal: controller.signal,
     })
 
     if (!response.ok) {
+      notifyAuthenticationExpired(path, response.status)
       throw new ApiError(await extractErrorMessage(response, path), response.status)
     }
 
@@ -94,6 +144,116 @@ async function request<T>(
   } finally {
     window.clearTimeout(timeout)
   }
+}
+
+export function register(
+  username: string,
+  password: string,
+  email: string,
+): Promise<EmailOtpRequestResponse> {
+  return request<EmailOtpRequestResponse>('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ username, email, password }),
+  })
+}
+
+export function requestEmailOtp(
+  email: string,
+  purpose: EmailOtpPurpose,
+): Promise<EmailOtpRequestResponse> {
+  return request<EmailOtpRequestResponse>('/api/auth/email-otp/request', {
+    method: 'POST',
+    body: JSON.stringify({ email, purpose }),
+  })
+}
+
+export function verifyEmailOtp(
+  email: string,
+  purpose: 'signup_verification' | 'verify_email' | 'passwordless_login',
+  code: string,
+): Promise<AuthSessionResponse> {
+  return request<AuthSessionResponse>('/api/auth/email-otp/verify', {
+    method: 'POST',
+    body: JSON.stringify({ email, purpose, code }),
+  })
+}
+
+export function verifyPasswordResetOtp(
+  email: string,
+  code: string,
+): Promise<PasswordResetVerificationResponse> {
+  return request<PasswordResetVerificationResponse>(
+    '/api/auth/email-otp/password-reset/verify',
+    { method: 'POST', body: JSON.stringify({ email, code }) },
+  )
+}
+
+export function completePasswordReset(
+  email: string,
+  resetToken: string,
+  password: string,
+): Promise<{ message: string }> {
+  return request<{ message: string }>(
+    '/api/auth/email-otp/password-reset/complete',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        email,
+        reset_token: resetToken,
+        password,
+      }),
+    },
+  )
+}
+
+export function login(
+  username: string,
+  password: string,
+): Promise<AuthSessionResponse> {
+  return request<AuthSessionResponse>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username, password }),
+  })
+}
+
+export function claimLegacyData(
+  username: string,
+  password: string,
+  email: string,
+  claimSecret: string,
+): Promise<AuthSessionResponse> {
+  return request<AuthSessionResponse>('/api/auth/claim-legacy', {
+    method: 'POST',
+    body: JSON.stringify({
+      username,
+      email,
+      password,
+      claim_secret: claimSecret,
+    }),
+  })
+}
+
+export function getCurrentUser(): Promise<AuthUser> {
+  return request<AuthUser>('/api/auth/me')
+}
+
+export async function getCsrfToken(): Promise<string> {
+  const response = await request<{ csrf_token: string }>('/api/auth/csrf')
+  return response.csrf_token
+}
+
+export function updateProfile(
+  username: string,
+  email: string | null,
+): Promise<AuthUser> {
+  return request<AuthUser>('/api/auth/me', {
+    method: 'PATCH',
+    body: JSON.stringify({ username, email }),
+  })
+}
+
+export function logout(): Promise<void> {
+  return request<void>('/api/auth/logout', { method: 'POST' })
 }
 
 export function getHealth(): Promise<HealthResponse> {
@@ -227,7 +387,26 @@ export function getKnowledgeGraph(
   const queryText = options?.query?.trim()
   if (queryText) params.set('q', queryText)
   const query = params.toString()
-  return request<KnowledgeGraph>(`/api/graph${query ? `?${query}` : ''}`)
+  const path = `/api/graph${query ? `?${query}` : ''}`
+  const requestKey = `${csrfToken ?? ''}:${path}`
+  const inFlight = graphRequestsInFlight.get(requestKey)
+  if (inFlight) return inFlight
+
+  const pending = request<KnowledgeGraph>(path)
+  graphRequestsInFlight.set(requestKey, pending)
+  void pending.then(
+    () => {
+      if (graphRequestsInFlight.get(requestKey) === pending) {
+        graphRequestsInFlight.delete(requestKey)
+      }
+    },
+    () => {
+      if (graphRequestsInFlight.get(requestKey) === pending) {
+        graphRequestsInFlight.delete(requestKey)
+      }
+    },
+  )
+  return pending
 }
 
 export interface RebuildGraphOptions {
@@ -322,12 +501,25 @@ async function consumeChatStream(
 ): Promise<ChatMessage> {
   let response: Response
   try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    }
+    new Headers(init.headers).forEach((value, key) => {
+      headers[key] = value
+    })
+    if (
+      csrfToken &&
+      !['GET', 'HEAD', 'OPTIONS'].includes(
+        (init.method ?? 'GET').toUpperCase(),
+      )
+    ) {
+      headers['X-CSRF-Token'] = csrfToken
+    }
     response = await fetch(`${API_BASE_URL}${path}`, {
       ...init,
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-      },
+      headers,
+      credentials: init.credentials ?? 'include',
     })
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
@@ -337,6 +529,7 @@ async function consumeChatStream(
   }
 
   if (!response.ok) {
+    notifyAuthenticationExpired(path, response.status)
     throw new ApiError(await extractErrorMessage(response, path), response.status)
   }
   if (!response.body) {

@@ -1,7 +1,12 @@
+import ipaddress
+import os
 from functools import lru_cache
 from pathlib import Path
+from secrets import token_urlsafe
 from typing import Literal
+from urllib.parse import urlsplit
 
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -10,7 +15,11 @@ DATA_DIR = BACKEND_DIR / "data"
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=BACKEND_DIR / ".env",
+        env_file=(
+            None
+            if os.environ.get("INTELLISEARCH_TESTING") == "1"
+            else BACKEND_DIR / ".env"
+        ),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -27,6 +36,18 @@ class Settings(BaseSettings):
     ]
     database_url: str = f"sqlite:///{DATA_DIR / 'intellisearch.db'}"
     default_username: str = "local"
+    jwt_secret_key: str = Field(default_factory=lambda: token_urlsafe(32))
+    jwt_access_token_minutes: int = 720
+    legacy_data_claim_secret: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_username: str | None = None
+    smtp_password: SecretStr | None = None
+    smtp_from_email: str | None = None
+    smtp_from_name: str = "IntelliSearch AI"
+    smtp_starttls: bool = True
+    smtp_use_ssl: bool = False
+    smtp_timeout_seconds: float = 15.0
 
     llm_provider: Literal["openai", "openai-compatible", "ollama"] = "ollama"
     llm_temperature: float = 0.2
@@ -78,6 +99,86 @@ class Settings(BaseSettings):
     web_fetch_timeout_seconds: float = 15.0
     web_fetch_max_bytes: int = 1_500_000
     web_save_max_chars: int = 40_000
+
+    @model_validator(mode="after")
+    def validate_auth_settings(self) -> "Settings":
+        if self.environment.lower() == "production":
+            if (
+                "jwt_secret_key" not in self.model_fields_set
+                or len(self.jwt_secret_key) < 32
+            ):
+                raise ValueError(
+                    "JWT_SECRET_KEY must be configured with at least 32 characters "
+                    "in production"
+                )
+            if (
+                not self.cors_origins
+                or not all(self._is_valid_origin(origin) for origin in self.cors_origins)
+                or not any(self._is_public_origin(origin) for origin in self.cors_origins)
+            ):
+                raise ValueError(
+                    "CORS_ORIGINS must contain valid origins and include the "
+                    "deployed frontend origin in production"
+                )
+        if self.jwt_access_token_minutes < 1:
+            raise ValueError("JWT_ACCESS_TOKEN_MINUTES must be positive")
+        if self.legacy_data_claim_secret and len(self.legacy_data_claim_secret) < 32:
+            raise ValueError(
+                "LEGACY_DATA_CLAIM_SECRET must contain at least 32 characters"
+            )
+        smtp_password_set = bool(
+            self.smtp_password and self.smtp_password.get_secret_value()
+        )
+        smtp_configured = any(
+            (self.smtp_host, self.smtp_username, smtp_password_set, self.smtp_from_email)
+        )
+        if smtp_configured and (not self.smtp_host or not self.smtp_from_email):
+            raise ValueError(
+                "SMTP_HOST and SMTP_FROM_EMAIL are required when SMTP is configured"
+            )
+        if bool(self.smtp_username) != smtp_password_set:
+            raise ValueError(
+                "SMTP_USERNAME and SMTP_PASSWORD must be configured together"
+            )
+        if self.smtp_use_ssl and self.smtp_starttls:
+            raise ValueError("SMTP_USE_SSL and SMTP_STARTTLS cannot both be enabled")
+        if not 1 <= self.smtp_port <= 65535:
+            raise ValueError("SMTP_PORT must be between 1 and 65535")
+        if self.smtp_timeout_seconds <= 0:
+            raise ValueError("SMTP_TIMEOUT_SECONDS must be positive")
+        return self
+
+    @staticmethod
+    def _is_valid_origin(origin: str) -> bool:
+        parsed = urlsplit(origin)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or parsed.username
+            or parsed.password
+        ):
+            return False
+        hostname = parsed.hostname
+        if not hostname or "*" in hostname:
+            return False
+        try:
+            parsed.port
+        except ValueError:
+            return False
+        return True
+
+    @staticmethod
+    def _is_public_origin(origin: str) -> bool:
+        hostname = urlsplit(origin).hostname
+        if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+            return False
+        try:
+            return not ipaddress.ip_address(hostname).is_loopback
+        except ValueError:
+            return True
 
 
 @lru_cache

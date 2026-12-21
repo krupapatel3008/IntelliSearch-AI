@@ -150,7 +150,7 @@ def test_delete_conversation_cascades_messages(client, db_engine):
     assert message_count == 0
 
 
-def test_default_user_is_created_once(client, db_engine):
+def test_authenticated_user_is_reused(client, db_engine):
     create_conversation(client)
     create_conversation(client)
 

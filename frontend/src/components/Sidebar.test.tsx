@@ -10,6 +10,17 @@ vi.mock('../hooks/useConversations', () => ({
   useConversations: vi.fn(),
 }))
 
+vi.mock('../hooks/useAuth', () => ({
+  useAuth: () => ({
+    user: { id: 1, username: 'test-user', created_at: '' },
+    isLoading: false,
+    login: vi.fn(),
+    register: vi.fn(),
+    claimLegacyData: vi.fn(),
+    logout: vi.fn(),
+  }),
+}))
+
 vi.mock('../hooks/useBackendHealth', () => ({
   useBackendHealth: () => ({ status: 'online', health: null }),
 }))
@@ -44,10 +55,10 @@ function mockConversations() {
   })
 }
 
-function renderSidebar() {
+function renderSidebar(isCollapsed = false) {
   return render(
     <MemoryRouter initialEntries={['/dashboard']}>
-      <Sidebar isOpen onClose={() => {}} />
+      <Sidebar isOpen isCollapsed={isCollapsed} onClose={() => {}} />
     </MemoryRouter>,
   )
 }
@@ -86,6 +97,35 @@ describe('Sidebar', () => {
       'href',
       '/settings',
     )
+  })
+
+  it('keeps every navigation route available in the collapsed state', () => {
+    renderSidebar(true)
+
+    expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveAttribute(
+      'href',
+      '/dashboard',
+    )
+    expect(screen.getByRole('link', { name: 'Chat' })).toHaveAttribute(
+      'href',
+      '/chat',
+    )
+    expect(
+      screen.getByRole('link', { name: 'Semantic search' }),
+    ).toHaveAttribute('href', '/search')
+    expect(screen.getByRole('link', { name: 'Documents' })).toHaveAttribute(
+      'href',
+      '/documents',
+    )
+    expect(screen.getByRole('link', { name: 'Knowledge graph' })).toHaveAttribute(
+      'href',
+      '/graph',
+    )
+    expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute(
+      'href',
+      '/settings',
+    )
+    expect(screen.queryByText('Backend online')).not.toBeInTheDocument()
   })
 
   it('lists recent conversations with message history only', () => {
