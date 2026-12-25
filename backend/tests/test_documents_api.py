@@ -1,3 +1,5 @@
+from copy import deepcopy
+
 import pymupdf
 from docx import Document as DocxDocument
 
@@ -211,6 +213,48 @@ def test_delete_document_removes_vectors_and_row(client, fake_vector_store):
     assert fake_vector_store.chunks == {}
     assert client.get(f"/api/documents/{document_id}").status_code == 404
     assert client.get("/api/documents").json() == []
+
+
+def test_delete_failure_preserves_document_graph_vectors_and_original(
+    client,
+    fake_vector_store,
+    monkeypatch,
+):
+    response = upload(
+        client,
+        "preserved.txt",
+        b"RAG uses embeddings.",
+        "text/plain",
+    )
+    assert response.status_code == 201
+    document_id = response.json()["id"]
+    vectors_before = deepcopy(fake_vector_store.chunks)
+    graph_before = client.get(
+        "/api/graph", params={"document_id": document_id}
+    ).json()
+    original_before = client.get(f"/api/documents/{document_id}/file")
+    assert original_before.status_code == 200
+
+    def fail_vector_deletion(_document_id: str) -> None:
+        raise RuntimeError("simulated vector store failure")
+
+    monkeypatch.setattr(
+        fake_vector_store,
+        "delete_document",
+        fail_vector_deletion,
+    )
+    deleted = client.delete(f"/api/documents/{document_id}")
+
+    assert deleted.status_code == 503
+    assert client.get(f"/api/documents/{document_id}").status_code == 200
+    assert fake_vector_store.chunks == vectors_before
+    assert (
+        client.get("/api/graph", params={"document_id": document_id}).json()
+        == graph_before
+    )
+    original_after = client.get(f"/api/documents/{document_id}/file")
+    assert original_after.status_code == 200
+    assert original_after.content == original_before.content
 
 
 def test_missing_document_returns_404(client):

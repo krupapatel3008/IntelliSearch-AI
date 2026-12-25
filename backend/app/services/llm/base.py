@@ -35,3 +35,17 @@ class LLMClient(ABC):
     async def ensure_ready(self, model: str) -> None:
         """Optional preflight check run before generation starts."""
         return None
+
+    async def generate_json(
+        self,
+        messages: list[LLMMessage],
+        *,
+        model: str,
+        format_schema: dict | None = None,
+        temperature: float = 0.0,
+        num_predict: int = 1500,
+    ) -> str:
+        """Generate a bounded, non-streaming JSON response."""
+        raise LLMProviderError(
+            "This LLM provider does not support structured generation."
+        )

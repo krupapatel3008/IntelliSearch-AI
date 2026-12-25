@@ -10,6 +10,8 @@ class GraphNodeRead(BaseModel):
     mention_count: int
     document_count: int
     document_ids: list[str]
+    aliases: list[str] = []
+    confidence: float | None = None
 
 
 class GraphEvidenceRead(BaseModel):
@@ -22,6 +24,8 @@ class GraphEvidenceRead(BaseModel):
     slide: int | None = None
     source_url: str | None = None
     sentence: str
+    chunk_id: str | None = None
+    confidence: float | None = None
 
 
 class GraphEdgeRead(BaseModel):
@@ -31,6 +35,7 @@ class GraphEdgeRead(BaseModel):
     relation: str
     evidence_count: int
     evidence: list[GraphEvidenceRead]
+    confidence: float | None = None
 
 
 class GraphDocumentRead(BaseModel):
@@ -71,6 +76,8 @@ class GraphRebuildJobRead(BaseModel):
     skipped: int
     failed: int
     current_document: str | None = None
+    current_batch: int = 0
+    total_batches: int = 0
     force: bool = False
     started_at: datetime | None = None
     finished_at: datetime | None = None

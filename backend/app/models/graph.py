@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from sqlalchemy import (
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -34,6 +35,11 @@ class GraphEntity(Base):
     normalized_name: Mapped[str] = mapped_column(String(200), nullable=False)
     entity_type: Mapped[str] = mapped_column(
         String(32), nullable=False, default="concept"
+    )
+    aliases_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    extraction_method: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
@@ -65,6 +71,10 @@ class GraphRelationship(Base):
         ForeignKey("graph_entities.id", ondelete="CASCADE"), index=True, nullable=False
     )
     relation: Mapped[str] = mapped_column(String(120), nullable=False)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    extraction_method: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
@@ -96,6 +106,11 @@ class GraphEvidence(Base):
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     page: Mapped[int | None] = mapped_column(Integer, nullable=True)
     sentence: Mapped[str] = mapped_column(Text, nullable=False)
+    chunk_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    extraction_method: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
 
 
 class GraphEntityMention(Base):

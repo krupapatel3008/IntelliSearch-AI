@@ -141,6 +141,25 @@ class FakeVectorStore:
         )
         return results
 
+    def get_chunks_by_ids(
+        self, chunk_ids, *, user_id: int
+    ) -> list[VectorSearchResult]:
+        results = []
+        for chunk_id in dict.fromkeys(chunk_ids):
+            record = self.chunks.get(chunk_id)
+            if record is None or record["metadata"].get("user_id") != user_id:
+                continue
+            results.append(
+                VectorSearchResult(
+                    chunk_id=chunk_id,
+                    content=record["document"],
+                    metadata=dict(record["metadata"]),
+                    distance=0.0,
+                    similarity=0.0,
+                )
+            )
+        return results
+
 
 class FakeEmailSender:
     def __init__(self) -> None:

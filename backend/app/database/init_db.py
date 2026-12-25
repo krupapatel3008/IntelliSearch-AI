@@ -23,11 +23,12 @@ def _migrate_sqlite_email_otp_user_id(connection) -> None:
     connection.exec_driver_sql(f"DROP TABLE {old_table_name}")
 
 
-def _migrate_sqlite_schema() -> None:
+def _migrate_sqlite_schema(target_engine=None) -> None:
     """Add authentication columns and legacy SQLite document columns."""
-    inspector = inspect(engine)
+    migration_engine = target_engine or engine
+    inspector = inspect(migration_engine)
     tables = set(inspector.get_table_names())
-    with engine.begin() as connection:
+    with migration_engine.begin() as connection:
         if "users" in tables:
             user_columns = {
                 column["name"] for column in inspector.get_columns("users")
@@ -60,20 +61,21 @@ def _migrate_sqlite_schema() -> None:
             }
             user_id_column = otp_columns.get("user_id")
             if user_id_column is not None and not user_id_column["nullable"]:
-                if engine.dialect.name == "sqlite":
+                if migration_engine.dialect.name == "sqlite":
                     _migrate_sqlite_email_otp_user_id(connection)
-                elif engine.dialect.name == "postgresql":
+                elif migration_engine.dialect.name == "postgresql":
                     connection.execute(
                         text(
                             "ALTER TABLE email_otps "
                             "ALTER COLUMN user_id DROP NOT NULL"
                         )
                     )
-        if engine.dialect.name != "sqlite" or "documents" not in tables:
+        if migration_engine.dialect.name != "sqlite":
             return
 
-        columns = {column["name"] for column in inspector.get_columns("documents")}
-        additions = {
+        if "documents" in tables:
+            columns = {column["name"] for column in inspector.get_columns("documents")}
+            additions = {
             "content_hash": "VARCHAR(64)",
             "error_message": "TEXT",
             "ocr_used": "BOOLEAN NOT NULL DEFAULT 0",
@@ -89,18 +91,50 @@ def _migrate_sqlite_schema() -> None:
             "graph_status": "VARCHAR(20) NOT NULL DEFAULT 'pending'",
             "graph_error": "TEXT",
             "graph_processed_at": "DATETIME",
-        }
-        for name, definition in additions.items():
-            if name not in columns:
-                connection.execute(
-                    text(f"ALTER TABLE documents ADD COLUMN {name} {definition}")
+            }
+            for name, definition in additions.items():
+                if name not in columns:
+                    connection.execute(
+                        text(f"ALTER TABLE documents ADD COLUMN {name} {definition}")
+                    )
+            connection.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_documents_content_hash "
+                    "ON documents (content_hash)"
                 )
-        connection.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_documents_content_hash "
-                "ON documents (content_hash)"
             )
-        )
+
+        graph_additions = {
+            "graph_entities": {
+                "aliases_json": "TEXT",
+                "confidence": "FLOAT",
+                "extraction_method": "VARCHAR(32)",
+            },
+            "graph_relationships": {
+                "confidence": "FLOAT",
+                "extraction_method": "VARCHAR(32)",
+            },
+            "graph_evidence": {
+                "chunk_id": "VARCHAR(128)",
+                "confidence": "FLOAT",
+                "extraction_method": "VARCHAR(32)",
+            },
+        }
+        for table_name, additions in graph_additions.items():
+            if table_name not in tables:
+                continue
+            columns = {
+                column["name"]
+                for column in inspector.get_columns(table_name)
+            }
+            for name, definition in additions.items():
+                if name not in columns:
+                    connection.execute(
+                        text(
+                            f"ALTER TABLE {table_name} "
+                            f"ADD COLUMN {name} {definition}"
+                        )
+                    )
 
 
 def init_db() -> None:

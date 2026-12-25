@@ -51,6 +51,31 @@ def test_chroma_store_filters_by_user_and_document(tmp_path: Path):
     assert [result.chunk_id for result in remaining] == ["d2:0"]
 
 
+def test_chroma_store_gets_exact_chunks_for_only_the_requested_user(
+    tmp_path: Path,
+):
+    store = ChromaVectorStore(directory=tmp_path / "chroma")
+    store.add_chunks(
+        ids=["owned:0", "owned:1", "other:0"],
+        embeddings=[[1.0, 0.0, 0.0]] * 3,
+        documents=["owned first", "owned second", "other user"],
+        metadatas=[
+            make_record("owned", 1, "owned.txt"),
+            {**make_record("owned", 1, "owned.txt"), "chunk_index": 1},
+            make_record("other", 2, "other.txt"),
+        ],
+    )
+
+    chunks = store.get_chunks_by_ids(
+        ["owned:1", "owned:0", "owned:1", "other:0"],
+        user_id=1,
+    )
+
+    assert {chunk.chunk_id for chunk in chunks} == {"owned:0", "owned:1"}
+    assert {chunk.content for chunk in chunks} == {"owned first", "owned second"}
+    assert all(chunk.metadata["user_id"] == 1 for chunk in chunks)
+
+
 def test_chroma_store_persists_and_deletes_across_instances(tmp_path: Path):
     directory = tmp_path / "chroma"
     store = ChromaVectorStore(directory=directory)

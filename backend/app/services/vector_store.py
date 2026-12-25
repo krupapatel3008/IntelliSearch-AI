@@ -25,6 +25,10 @@ class VectorSearchResult:
     similarity: float
 
 
+class VectorStoreLookupError(Exception):
+    """Raised when an exact local chunk lookup fails."""
+
+
 class ChromaVectorStore:
     """Persistent local ChromaDB collection storing document chunk embeddings."""
 
@@ -161,6 +165,40 @@ class ChromaVectorStore:
         chunks.sort(
             key=lambda chunk: int(chunk.metadata.get("chunk_index", 0) or 0)
         )
+        return chunks
+
+    def get_chunks_by_ids(
+        self, chunk_ids: Sequence[str], *, user_id: int
+    ) -> list[VectorSearchResult]:
+        unique_ids = list(dict.fromkeys(chunk_ids))
+        if not unique_ids:
+            return []
+        try:
+            result = self._get_collection().get(
+                ids=unique_ids,
+                where={"user_id": user_id},
+                include=["documents", "metadatas"],
+            )
+        except Exception as exc:
+            raise VectorStoreLookupError(
+                "Could not retrieve source chunks from the local vector store."
+            ) from exc
+
+        ids = result.get("ids") or []
+        documents = result.get("documents") or []
+        metadatas = result.get("metadatas") or []
+        chunks: list[VectorSearchResult] = []
+        for index, chunk_id in enumerate(ids):
+            metadata = metadatas[index] if index < len(metadatas) else {}
+            chunks.append(
+                VectorSearchResult(
+                    chunk_id=chunk_id,
+                    content=documents[index] if index < len(documents) else "",
+                    metadata=dict(metadata or {}),
+                    distance=0.0,
+                    similarity=0.0,
+                )
+            )
         return chunks
 
 

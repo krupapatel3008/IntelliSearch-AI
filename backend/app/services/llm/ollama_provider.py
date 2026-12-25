@@ -277,6 +277,67 @@ class OllamaProvider(LLMClient):
         except httpx2.TransportError as exc:
             raise LLMProviderError(self._connection_error_message()) from exc
 
+    async def generate_json(
+        self,
+        messages: list[LLMMessage],
+        *,
+        model: str,
+        format_schema: dict | None = None,
+        temperature: float = 0.0,
+        num_predict: int = 1500,
+    ) -> str:
+        """Generate one bounded JSON response without streaming."""
+        url = f"{self.base_url}/api/chat"
+        payload: dict = {
+            "model": model,
+            "messages": [
+                {"role": message.role, "content": message.content}
+                for message in messages
+            ],
+            "stream": False,
+            "options": {
+                "temperature": temperature,
+                "num_predict": num_predict,
+                "num_ctx": 4096,
+            },
+        }
+        if format_schema is not None:
+            payload["format"] = format_schema
+
+        try:
+            async with httpx2.AsyncClient(
+                timeout=httpx2.Timeout(self.timeout), transport=self.transport
+            ) as client:
+                response = await client.post(url, json=payload)
+        except httpx2.TimeoutException as exc:
+            raise LLMProviderError(
+                "Ollama timed out while generating structured graph data."
+            ) from exc
+        except httpx2.TransportError as exc:
+            raise LLMProviderError(self._connection_error_message()) from exc
+
+        if response.status_code >= 400:
+            raise LLMProviderError(
+                self._format_error(response.status_code, response.content, model)
+            )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise LLMProviderError(
+                "Ollama returned malformed structured graph output."
+            ) from exc
+        if isinstance(data, dict) and data.get("error"):
+            raise LLMProviderError(
+                f"Ollama returned an error: {self._clean(data['error'])}"
+            )
+        message = data.get("message") if isinstance(data, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            raise LLMProviderError(
+                "Ollama returned an empty structured graph response."
+            )
+        return content
+
     def _connection_error_message(self) -> str:
         return (
             f"Could not reach Ollama at {self.base_url}. Make sure Ollama is "

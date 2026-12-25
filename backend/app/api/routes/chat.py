@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from collections.abc import AsyncIterator
 
 from fastapi import APIRouter
@@ -18,6 +19,7 @@ from app.models.message import Message
 from app.schemas.chat import ChatRequest, RegenerateRequest
 from app.schemas.message import MessageRead
 from app.services import conversation_service, rag_service, web_search
+from app.services import graph_rag_service
 from app.services.llm import prompts
 from app.services.llm import service as llm_service
 from app.services.llm.base import LLMClient, LLMMessage, LLMProviderError
@@ -28,6 +30,54 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/conversations", tags=["chat"])
 
 STREAM_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+_CITATION_MARKER_RE = re.compile(r"\d+(?:\s*,\s*\d+)*")
+
+
+class _CitationMarkerFilter:
+    def __init__(self, allowed_ids: set[int]) -> None:
+        self.allowed_ids = allowed_ids
+        self.buffer = ""
+
+    def feed(self, delta: str) -> str:
+        self.buffer += delta
+        output: list[str] = []
+        while self.buffer:
+            start = self.buffer.find("[")
+            if start < 0:
+                output.append(self.buffer)
+                self.buffer = ""
+                break
+            if start:
+                output.append(self.buffer[:start])
+                self.buffer = self.buffer[start:]
+                continue
+
+            end = self.buffer.find("]", 1)
+            if end < 0:
+                if len(self.buffer) > 40:
+                    output.append("[")
+                    self.buffer = self.buffer[1:]
+                    continue
+                break
+
+            marker = self.buffer[1:end]
+            if _CITATION_MARKER_RE.fullmatch(marker):
+                marker_ids = {
+                    int(part.strip()) for part in marker.split(",")
+                }
+                if marker_ids and marker_ids <= self.allowed_ids:
+                    output.append(self.buffer[: end + 1])
+            else:
+                output.append(self.buffer[: end + 1])
+            self.buffer = self.buffer[end + 1 :]
+        return "".join(output)
+
+    def finish(self) -> str:
+        remaining = self.buffer
+        self.buffer = ""
+        if re.fullmatch(r"\[\s*\d+(?:\s*,\s*\d*)*\s*", remaining):
+            return ""
+        return remaining
 
 
 def _sse_event(event: str, data: dict) -> str:
@@ -56,6 +106,48 @@ def _run_web_search(
     return context, web_search.build_web_citations(included)
 
 
+def _retrieve_document_chunks(
+    *,
+    db,
+    user_id: int,
+    query: str,
+    top_k: int,
+    embedder,
+    vector_store,
+    document_ids: list[str] | None,
+    settings,
+) -> list[rag_service.RetrievedChunk]:
+    vector_chunks = rag_service.retrieve_chunks(
+        db,
+        user_id,
+        query,
+        top_k=top_k,
+        embedder=embedder,
+        vector_store=vector_store,
+        document_ids=document_ids,
+    )
+    if not settings.graph_rag_enabled:
+        return vector_chunks
+    try:
+        graph_chunks = graph_rag_service.retrieve_graph_chunks(
+            db,
+            user_id=user_id,
+            query=query,
+            vector_chunks=vector_chunks,
+            vector_store=vector_store,
+            document_ids=document_ids,
+        )
+    except graph_rag_service.GraphRAGError as exc:
+        logger.warning(
+            "Graph evidence retrieval unavailable for user %s; "
+            "continuing with vector RAG: %s",
+            user_id,
+            exc,
+        )
+        return vector_chunks
+    return rag_service.merge_retrieved_chunks(vector_chunks, graph_chunks)
+
+
 async def _stream_answer(
     *,
     conversation_id: str,
@@ -67,8 +159,20 @@ async def _stream_answer(
     user_message_event: dict | None,
     replace_message_id: str | None,
     citations: list[dict] | None = None,
+    validate_citations: bool = False,
 ) -> AsyncIterator[str]:
     chunks: list[str] = []
+    citation_filter = (
+        _CitationMarkerFilter(
+            {
+                int(citation["id"])
+                for citation in citations or []
+                if isinstance(citation.get("id"), int)
+            }
+        )
+        if validate_citations
+        else None
+    )
     try:
         if user_message_event is not None:
             yield _sse_event("user_message", user_message_event)
@@ -76,8 +180,12 @@ async def _stream_answer(
         async for delta in client.stream_chat(llm_messages, model=model):
             if not delta:
                 continue
-            chunks.append(delta)
-            yield _sse_event("token", {"delta": delta})
+            filtered_delta = (
+                citation_filter.feed(delta) if citation_filter else delta
+            )
+            if filtered_delta:
+                chunks.append(filtered_delta)
+                yield _sse_event("token", {"delta": filtered_delta})
     except LLMProviderError as exc:
         logger.warning("LLM provider error in conversation %s: %s", conversation_id, exc)
         yield _sse_event("error", {"detail": str(exc)})
@@ -91,6 +199,12 @@ async def _stream_answer(
             {"detail": "The AI provider failed unexpectedly. Please try again."},
         )
         return
+
+    if citation_filter is not None:
+        tail = citation_filter.finish()
+        if tail:
+            chunks.append(tail)
+            yield _sse_event("token", {"delta": tail})
 
     content = "".join(chunks).strip()
     if not content:
@@ -203,14 +317,15 @@ def stream_chat(
     context = ""
     citations: list[dict] | None = None
     if payload.mode == "documents":
-        rag_chunks = rag_service.retrieve_chunks(
-            db,
-            user.id,
-            payload.content,
+        rag_chunks = _retrieve_document_chunks(
+            db=db,
+            user_id=user.id,
+            query=payload.content,
             top_k=payload.top_k or settings.rag_top_k,
             embedder=embedder,
             vector_store=vector_store,
             document_ids=payload.document_ids,
+            settings=settings,
         )
         if rag_chunks:
             context, included = rag_service.build_context(
@@ -308,6 +423,7 @@ def stream_chat(
         },
         replace_message_id=None,
         citations=citations,
+        validate_citations=payload.mode == "documents",
     )
     return StreamingResponse(
         stream, media_type="text/event-stream", headers=STREAM_HEADERS
@@ -333,14 +449,15 @@ def regenerate_chat(
     context = ""
     citations: list[dict] | None = None
     if payload.mode == "documents":
-        rag_chunks = rag_service.retrieve_chunks(
-            db,
-            user.id,
-            history[-1].content,
+        rag_chunks = _retrieve_document_chunks(
+            db=db,
+            user_id=user.id,
+            query=history[-1].content,
             top_k=payload.top_k or settings.rag_top_k,
             embedder=embedder,
             vector_store=vector_store,
             document_ids=payload.document_ids,
+            settings=settings,
         )
         if rag_chunks:
             context, included = rag_service.build_context(
@@ -404,6 +521,7 @@ def regenerate_chat(
         user_message_event=None,
         replace_message_id=old_assistant_id,
         citations=citations,
+        validate_citations=payload.mode == "documents",
     )
     return StreamingResponse(
         stream, media_type="text/event-stream", headers=STREAM_HEADERS

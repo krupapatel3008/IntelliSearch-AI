@@ -43,6 +43,25 @@ def done_message(response) -> dict:
     return events[-1][1]["message"]
 
 
+def test_context_budget_excludes_graph_chunk_without_its_supporting_text():
+    graph_chunk = RetrievedChunk(
+        chunk_id="graph-document:0",
+        content=("Unrelated introductory text. " * 5) + "Verified supporting sentence.",
+        document_id="graph-document",
+        filename="graph.txt",
+        page=None,
+        chunk_index=0,
+        similarity=0.0,
+        file_type="txt",
+        supporting_text="Verified supporting sentence.",
+    )
+
+    context, included = build_context([graph_chunk], max_chars=70)
+
+    assert context == ""
+    assert included == []
+
+
 def test_documents_mode_grounds_answer_and_saves_citations(
     client, fake_vector_store, monkeypatch
 ):

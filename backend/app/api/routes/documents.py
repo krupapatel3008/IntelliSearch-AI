@@ -198,5 +198,11 @@ def delete_document(
     user: CurrentUser,
     vector_store: VectorStoreDep,
 ) -> Response:
-    document_service.delete_document(db, user.id, document_id, vector_store)
+    try:
+        document_service.delete_document(db, user.id, document_id, vector_store)
+    except document_service.DocumentVectorDeletionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)

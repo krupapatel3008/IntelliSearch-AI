@@ -89,9 +89,10 @@ class RetrievedChunk:
     file_type: str = ""
     slide: int | None = None
     source_url: str | None = None
+    supporting_text: str | None = None
 
 
-def _to_chunk(
+def to_retrieved_chunk(
     result: VectorSearchResult,
     document_info: tuple[str, str, str | None] | None = None,
 ) -> RetrievedChunk:
@@ -188,7 +189,7 @@ def retrieve_chunks(
             continue
         metadata_document_id = str(result.metadata.get("document_id", ""))
         chunks.append(
-            _to_chunk(result, document_info.get(metadata_document_id))
+            to_retrieved_chunk(result, document_info.get(metadata_document_id))
         )
     return chunks[:top_k]
 
@@ -221,12 +222,33 @@ def build_context(
         block = f"{header}\n{chunk.content.strip()}"
         if len(block) > remaining:
             block = block[:remaining].rstrip()
+            if chunk.supporting_text and (
+                " ".join(chunk.supporting_text.split())
+                not in " ".join(block.split())
+            ):
+                continue
         blocks.append(block)
         included.append(chunk)
         used += len(block) + 2
         if used >= max_chars:
             break
     return "\n\n".join(blocks), included
+
+
+def merge_retrieved_chunks(
+    vector_chunks: Sequence[RetrievedChunk],
+    graph_chunks: Sequence[RetrievedChunk],
+) -> list[RetrievedChunk]:
+    """Keep vector ranking, then append bounded, deduplicated graph evidence."""
+    merged: list[RetrievedChunk] = []
+    seen: set[tuple[str, str]] = set()
+    for chunk in (*vector_chunks, *graph_chunks):
+        key = (chunk.document_id, chunk.chunk_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(chunk)
+    return merged
 
 
 def build_citations(chunks: Sequence[RetrievedChunk]) -> list[dict]:

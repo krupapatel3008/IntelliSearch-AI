@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import logging
 import re
+import asyncio
+import os
+import json
 from collections import defaultdict
-from dataclasses import dataclass
-from typing import Protocol, Sequence
+from dataclasses import dataclass, field
+from typing import Callable, Protocol, Sequence
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.document import Document, PPT_FILE_TYPES, source_type_for_file_type
@@ -15,6 +18,18 @@ from app.models.graph import (
     GraphEntityMention,
     GraphEvidence,
     GraphRelationship,
+)
+from app.core.config import get_settings
+from app.services.llm.service import resolve_llm
+from app.services.graph_extraction import (
+    GraphExtractionCancelled,
+    RelationshipExtractionDiagnostics,
+    extract_semantic_graph,
+)
+from app.services.document_graph_lock import document_graph_lock
+from app.services.graph_predicates import (
+    normalize_predicate,
+    relationship_evidence_rejection,
 )
 
 logger = logging.getLogger(__name__)
@@ -444,6 +459,9 @@ class ExtractedEntity:
     name: str
     normalized_name: str
     entity_type: str
+    aliases: tuple[str, ...] = ()
+    confidence: float | None = None
+    extraction_method: str = "regex"
 
 
 @dataclass(frozen=True)
@@ -454,6 +472,9 @@ class ExtractedRelationship:
     chunk_index: int
     page_number: int | None
     sentence: str
+    confidence: float | None = None
+    chunk_id: str | None = None
+    extraction_method: str = "regex"
 
 
 @dataclass(frozen=True)
@@ -461,6 +482,15 @@ class GraphExtraction:
     entities: dict[str, ExtractedEntity]
     mentions: dict[str, dict[int, int | None]]
     relationships: list[ExtractedRelationship]
+    extraction_method: str = "regex"
+    extraction_outcome: str = "legitimately_empty"
+    relationship_diagnostics: RelationshipExtractionDiagnostics = field(
+        default_factory=RelationshipExtractionDiagnostics
+    )
+
+
+class GraphExtractionPreservationError(Exception):
+    """Extraction was unusable and must not replace existing graph data."""
 
 
 def _strip_possessive(token: str) -> str:
@@ -702,33 +732,7 @@ def _relation_label(connector: str) -> str | None:
     label = label.strip(" .,;:")
     if not label or len(label) > 60:
         return None
-    return {
-        "associated with": "related to",
-        "linked to": "related to",
-        "relates to": "related to",
-        "improve": "improves",
-        "enhances": "improves",
-        "boosts": "improves",
-        "increases": "improves",
-        "includes": "contains",
-        "comprises": "contains",
-        "consists of": "contains",
-        "requires": "depends on",
-        "require": "depends on",
-        "needs": "depends on",
-        "need": "depends on",
-        "relies on": "depends on",
-        "use": "uses",
-        "used to": "uses",
-        "used for": "uses",
-        "utilizes": "uses",
-        "utilises": "uses",
-        "leverages": "uses",
-        "store": "stores",
-        "stored in": "stores",
-        "retrieve": "retrieves",
-        "retrieved from": "retrieves",
-    }.get(label, label)
+    return normalize_predicate(label)
 
 
 def _anaphora_evidence(
@@ -835,6 +839,7 @@ def extract_graph(chunks: Sequence[ChunkLike]) -> GraphExtraction:
     entities: dict[str, ExtractedEntity] = {}
     mentions: dict[str, dict[int, int | None]] = {}
     relationships: dict[tuple[str, str, str, int, str], ExtractedRelationship] = {}
+    relationship_diagnostics = RelationshipExtractionDiagnostics()
 
     for chunk_index, page_number, paragraphs in chunk_paragraphs:
         previous_sentence: str | None = None
@@ -890,6 +895,10 @@ def extract_graph(chunks: Sequence[ChunkLike]) -> GraphExtraction:
                     right_norm = str(right["normalized"])
 
                     if left_norm == right_norm:
+                        connector = sentence[int(left["end"]) : int(right["start"])]
+                        if _relation_label(connector) is not None:
+                            relationship_diagnostics.proposed += 1
+                            relationship_diagnostics.reject("self_loop")
                         active_source = None
                         active_relation = None
                         continue
@@ -917,7 +926,18 @@ def extract_graph(chunks: Sequence[ChunkLike]) -> GraphExtraction:
                     if relation is None:
                         continue
 
+                    relationship_diagnostics.proposed += 1
                     source_norm = active_source or left_norm
+                    rejection = relationship_evidence_rejection(
+                        subject_names=(entities[source_norm].name,),
+                        predicate=relation,
+                        object_names=(entities[right_norm].name,),
+                        evidence=evidence_sentence,
+                    )
+                    if rejection is not None:
+                        relationship_diagnostics.reject(rejection)
+                        continue
+
                     key = (
                         source_norm,
                         right_norm,
@@ -926,6 +946,7 @@ def extract_graph(chunks: Sequence[ChunkLike]) -> GraphExtraction:
                         evidence_sentence,
                     )
                     if key in relationships:
+                        relationship_diagnostics.reject("duplicate")
                         continue
 
                     relationships[key] = ExtractedRelationship(
@@ -936,6 +957,7 @@ def extract_graph(chunks: Sequence[ChunkLike]) -> GraphExtraction:
                         page_number=page_number,
                         sentence=evidence_sentence,
                     )
+                    relationship_diagnostics.accepted += 1
 
                 resolved_entities = {
                     str(mention["normalized"]) for mention in sentence_mentions
@@ -953,10 +975,11 @@ def extract_graph(chunks: Sequence[ChunkLike]) -> GraphExtraction:
         entities=entities,
         mentions=mentions,
         relationships=list(relationships.values()),
+        relationship_diagnostics=relationship_diagnostics,
     )
 
 
-def delete_document_graph(
+def _delete_document_graph(
     db: Session,
     *,
     document_id: str,
@@ -991,42 +1014,57 @@ def delete_document_graph(
     )
 
     removed_relationships = 0
-    for relationship_id in evidence_relationship_ids:
-        remaining = db.scalar(
-            select(func.count())
-            .select_from(GraphEvidence)
-            .where(GraphEvidence.relationship_id == relationship_id)
-        )
-        if remaining:
-            continue
-        result = db.execute(
-            delete(GraphRelationship).where(GraphRelationship.id == relationship_id)
-        )
-        removed_relationships += result.rowcount or 0
-
-    removed_entities = 0
-    for entity_id in mention_entity_ids:
-        remaining_mentions = db.scalar(
-            select(func.count())
-            .select_from(GraphEntityMention)
-            .where(GraphEntityMention.entity_id == entity_id)
-        )
-        if remaining_mentions:
-            continue
-        remaining_relationships = db.scalar(
-            select(func.count())
-            .select_from(GraphRelationship)
-            .where(
-                or_(
-                    GraphRelationship.source_entity_id == entity_id,
-                    GraphRelationship.target_entity_id == entity_id,
+    if evidence_relationship_ids:
+        remaining_relationship_ids = set(
+            db.scalars(
+                select(GraphEvidence.relationship_id)
+                .where(
+                    GraphEvidence.relationship_id.in_(evidence_relationship_ids)
                 )
+                .distinct()
             )
         )
-        if remaining_relationships:
-            continue
-        result = db.execute(delete(GraphEntity).where(GraphEntity.id == entity_id))
-        removed_entities += result.rowcount or 0
+        orphan_relationship_ids = evidence_relationship_ids - remaining_relationship_ids
+        if orphan_relationship_ids:
+            result = db.execute(
+                delete(GraphRelationship).where(
+                    GraphRelationship.id.in_(orphan_relationship_ids)
+                )
+            )
+            removed_relationships = result.rowcount or 0
+
+    removed_entities = 0
+    if mention_entity_ids:
+        remaining_mention_ids = set(
+            db.scalars(
+                select(GraphEntityMention.entity_id)
+                .where(GraphEntityMention.entity_id.in_(mention_entity_ids))
+                .distinct()
+            )
+        )
+        orphan_entity_ids = mention_entity_ids - remaining_mention_ids
+        if orphan_entity_ids:
+            related_entity_ids = set(
+                db.scalars(
+                    select(GraphRelationship.source_entity_id)
+                    .where(
+                        GraphRelationship.source_entity_id.in_(orphan_entity_ids)
+                    )
+                    .union(
+                        select(GraphRelationship.target_entity_id).where(
+                            GraphRelationship.target_entity_id.in_(orphan_entity_ids)
+                        )
+                    )
+                )
+            )
+            deletable_entity_ids = orphan_entity_ids - related_entity_ids
+            if deletable_entity_ids:
+                result = db.execute(
+                    delete(GraphEntity).where(
+                        GraphEntity.id.in_(deletable_entity_ids)
+                    )
+                )
+                removed_entities = result.rowcount or 0
 
     if commit:
         db.commit()
@@ -1038,19 +1076,301 @@ def delete_document_graph(
     }
 
 
+def delete_document_graph(
+    db: Session,
+    *,
+    document_id: str,
+    user_id: int,
+    commit: bool = True,
+) -> dict[str, int]:
+    with document_graph_lock(document_id):
+        return _delete_document_graph(
+            db,
+            document_id=document_id,
+            user_id=user_id,
+            commit=commit,
+        )
+
+
+def extract_graph_semantic_or_regex(
+    chunks: Sequence[ChunkLike],
+    *,
+    document_id: str,
+    progress_callback: Callable[[int, int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> GraphExtraction:
+    """Use local Ollama for semantic extraction; keep deterministic extraction as fallback."""
+    if cancel_check is not None and cancel_check():
+        raise GraphExtractionCancelled()
+    if os.environ.get("INTELLISEARCH_TESTING") == "1":
+        fallback = extract_graph(chunks)
+        if cancel_check is not None and cancel_check():
+            raise GraphExtractionCancelled()
+        if fallback.entities and fallback.relationships:
+            outcome = "provider_failure_fallback_success_entities_and_relationships"
+        elif fallback.entities:
+            outcome = "provider_failure_fallback_success_entities_only"
+        else:
+            outcome = "provider_failure_fallback_success_empty"
+        return GraphExtraction(
+            entities=fallback.entities,
+            mentions=fallback.mentions,
+            relationships=fallback.relationships,
+            extraction_method="regex_fallback",
+            extraction_outcome=outcome,
+            relationship_diagnostics=fallback.relationship_diagnostics,
+        )
+
+    settings = get_settings()
+    try:
+        resolved = resolve_llm(
+            "ollama",
+            settings.ollama_model,
+            settings,
+        )
+
+        async def run() -> object:
+            return await extract_semantic_graph(
+                chunks,
+                document_id=document_id,
+                client=resolved.client,
+                model=resolved.model,
+                progress_callback=progress_callback,
+                cancel_check=cancel_check,
+            )
+
+        semantic = asyncio.run(run())
+        entities = {
+            item.normalized_name: ExtractedEntity(
+                name=item.name,
+                normalized_name=item.normalized_name,
+                entity_type=item.entity_type,
+                aliases=item.aliases,
+                confidence=item.confidence,
+                extraction_method="ollama",
+            )
+            for item in semantic.entities.values()
+        }
+        mentions = dict(semantic.mentions)
+        relationships = [
+            ExtractedRelationship(
+                source=item.source,
+                target=item.target,
+                relation=item.relation,
+                chunk_index=item.chunk_index,
+                page_number=item.page_number,
+                sentence=item.sentence,
+                confidence=item.confidence,
+                chunk_id=item.chunk_id,
+                extraction_method="ollama",
+            )
+            for item in semantic.relationships
+        ]
+        return GraphExtraction(
+            entities=entities,
+            mentions=mentions,
+            relationships=relationships,
+            extraction_method="ollama",
+            extraction_outcome=semantic.outcome,
+            relationship_diagnostics=semantic.relationship_diagnostics,
+        )
+    except GraphExtractionCancelled:
+        raise
+    except Exception:
+        if cancel_check is not None and cancel_check():
+            raise GraphExtractionCancelled()
+        logger.exception(
+            "Ollama semantic extraction failed for document %s; using deterministic fallback",
+            document_id,
+        )
+        if progress_callback is not None:
+            progress_callback(0, 0)
+        try:
+            fallback = extract_graph(chunks)
+        except Exception:
+            logger.exception(
+                "Deterministic fallback extraction also failed for document %s",
+                document_id,
+            )
+            return GraphExtraction(
+                entities={},
+                mentions={},
+                relationships=[],
+                extraction_method="fallback_failed",
+                extraction_outcome="fallback_failed",
+            )
+        if fallback.entities and fallback.relationships:
+            outcome = "fallback_success_entities_and_relationships"
+        elif fallback.entities:
+            outcome = "fallback_success_entities_only"
+        else:
+            outcome = "fallback_success_empty"
+        return GraphExtraction(
+            entities=fallback.entities,
+            mentions=fallback.mentions,
+            relationships=fallback.relationships,
+            extraction_method="regex_fallback",
+            extraction_outcome=outcome,
+            relationship_diagnostics=fallback.relationship_diagnostics,
+        )
+
+
 def index_document_graph(
     db: Session,
     *,
     document_id: str,
     user_id: int,
     chunks: Sequence[ChunkLike],
+    progress_callback: Callable[[int, int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> dict[str, int]:
+    with document_graph_lock(document_id):
+        return _index_document_graph_locked(
+            db,
+            document_id=document_id,
+            user_id=user_id,
+            chunks=chunks,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+        )
+
+
+def _index_document_graph_locked(
+    db: Session,
+    *,
+    document_id: str,
+    user_id: int,
+    chunks: Sequence[ChunkLike],
+    progress_callback: Callable[[int, int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, int]:
     """Replace a document's graph contribution with fresh extraction results."""
+    if cancel_check is not None and cancel_check():
+        raise GraphExtractionCancelled()
+    extraction = extract_graph_semantic_or_regex(
+        chunks,
+        document_id=document_id,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )
+    if cancel_check is not None and cancel_check():
+        raise GraphExtractionCancelled()
+    settings = get_settings()
+    min_entity_confidence = settings.graph_min_entity_confidence
+    min_relationship_confidence = settings.graph_min_relationship_confidence
+    logger.info(
+        "Knowledge graph extraction diagnostics for document %s: method=%s outcome=%s relationships=%s",
+        document_id,
+        extraction.extraction_method,
+        extraction.extraction_outcome,
+        extraction.relationship_diagnostics.to_dict(),
+    )
+
+    has_existing_graph = db.scalar(
+        select(
+            exists().where(GraphEvidence.document_id == document_id)
+            | exists().where(GraphEntityMention.document_id == document_id)
+        )
+    )
+
+    unusable_outcomes = {
+        "unusable_output",
+        "provider_failure",
+        "fallback_failed",
+    }
+    if extraction.extraction_outcome in unusable_outcomes:
+        if (
+            extraction.extraction_outcome == "unusable_output"
+            and not has_existing_graph
+            and extraction.entities
+            and not extraction.relationships
+        ):
+            extraction = GraphExtraction(
+                entities=extraction.entities,
+                mentions=extraction.mentions,
+                relationships=[],
+                extraction_method=extraction.extraction_method,
+                extraction_outcome="successful_entities_only",
+                relationship_diagnostics=extraction.relationship_diagnostics,
+            )
+        else:
+            raise GraphExtractionPreservationError(
+                "Extraction was unusable and existing graph data was preserved."
+            )
+
+    if (
+        extraction.extraction_outcome.startswith("fallback_success_empty")
+        or extraction.extraction_outcome
+        == "provider_failure_fallback_success_empty"
+    ):
+        if has_existing_graph:
+            return {"entities": 0, "relationships": 0, "evidence": 0, "mentions": 0}
+    elif extraction.extraction_outcome == "legitimately_empty":
+        if has_existing_graph:
+            return {"entities": 0, "relationships": 0, "evidence": 0, "mentions": 0}
+    elif extraction.extraction_outcome in {
+        "successful_entities_only",
+        "fallback_success_entities_only",
+        "provider_failure_fallback_success_entities_only",
+    }:
+        if has_existing_graph:
+            return {"entities": 0, "relationships": 0, "evidence": 0, "mentions": 0}
+
+    # Ollama items below the configured conservative confidence gates are
+    # never persisted. Regex and legacy fallback items have no model scores.
+    filtered_entities = {
+        normalized: extracted
+        for normalized, extracted in extraction.entities.items()
+        if extracted.extraction_method != "ollama"
+        or extracted.confidence is None
+        or extracted.confidence >= min_entity_confidence
+    }
+    filtered_relationships = [
+        item
+        for item in extraction.relationships
+        if item.source in filtered_entities
+        and item.target in filtered_entities
+        and (
+            item.extraction_method != "ollama"
+            or item.confidence is None
+            or item.confidence >= min_relationship_confidence
+        )
+    ]
+    if (
+        extraction.relationship_diagnostics.proposed
+        and not filtered_relationships
+        and has_existing_graph
+    ):
+        raise GraphExtractionPreservationError(
+            "No proposed relationships passed validation; existing graph data was preserved."
+        )
+    extraction = GraphExtraction(
+        entities=filtered_entities,
+        mentions={
+            normalized: chunk_pages
+            for normalized, chunk_pages in extraction.mentions.items()
+            if normalized in filtered_entities
+        },
+        relationships=filtered_relationships,
+        extraction_method=extraction.extraction_method,
+        extraction_outcome=(
+            "legitimately_empty"
+            if not filtered_entities
+            else extraction.extraction_outcome
+        ),
+        relationship_diagnostics=extraction.relationship_diagnostics,
+    )
+
+    if cancel_check is not None and cancel_check():
+        raise GraphExtractionCancelled()
     delete_document_graph(
         db, document_id=document_id, user_id=user_id, commit=False
     )
-    extraction = extract_graph(chunks)
+    if cancel_check is not None and cancel_check():
+        raise GraphExtractionCancelled()
     if not extraction.entities:
+        if cancel_check is not None and cancel_check():
+            raise GraphExtractionCancelled()
         db.commit()
         return {
             "entities": 0,
@@ -1077,10 +1397,29 @@ def index_document_graph(
                 name=extracted.name,
                 normalized_name=normalized,
                 entity_type=extracted.entity_type,
+                aliases_json=json.dumps(list(extracted.aliases), ensure_ascii=False)
+                if extracted.aliases
+                else None,
+                confidence=extracted.confidence,
+                extraction_method=extracted.extraction_method,
             )
             db.add(entity)
             existing_entities[normalized] = entity
             created_entities += 1
+        else:
+            if extracted.confidence is not None:
+                entity.confidence = (
+                    extracted.confidence
+                    if entity.confidence is None
+                    else max(entity.confidence, extracted.confidence)
+                )
+            if extracted.aliases:
+                entity.aliases_json = json.dumps(
+                    list(extracted.aliases),
+                    ensure_ascii=False,
+                )
+            if extracted.extraction_method:
+                entity.extraction_method = extracted.extraction_method
         entity_map[normalized] = entity
     db.flush()
 
@@ -1111,7 +1450,8 @@ def index_document_graph(
     created_relationships = 0
     evidence_added = 0
     relationship_map: dict[tuple[str, str, str], GraphRelationship] = {}
-    seen_evidence: set[tuple[str, str, int, str]] = set()
+    seen_evidence: set[tuple[tuple[str, str, str], str, int, str]] = set()
+    pending_evidence: list[tuple[GraphRelationship, ExtractedRelationship]] = []
     for item in extraction.relationships:
         source_entity = entity_map[item.source]
         target_entity = entity_map[item.target]
@@ -1123,14 +1463,23 @@ def index_document_graph(
                 source_entity_id=source_entity.id,
                 target_entity_id=target_entity.id,
                 relation=item.relation,
+                confidence=item.confidence,
+                extraction_method=item.extraction_method,
             )
             db.add(relationship)
-            db.flush()
             existing_relationships[key] = relationship
             created_relationships += 1
+        else:
+            if item.confidence is not None:
+                relationship.confidence = (
+                    item.confidence
+                    if relationship.confidence is None
+                    else max(relationship.confidence, item.confidence)
+                )
+            relationship.extraction_method = item.extraction_method
         relationship_map[key] = relationship
         evidence_key = (
-            relationship.id,
+            key,
             document_id,
             item.chunk_index,
             item.sentence,
@@ -1138,6 +1487,10 @@ def index_document_graph(
         if evidence_key in seen_evidence:
             continue
         seen_evidence.add(evidence_key)
+        pending_evidence.append((relationship, item))
+
+    db.flush()
+    for relationship, item in pending_evidence:
         db.add(
             GraphEvidence(
                 relationship_id=relationship.id,
@@ -1145,6 +1498,9 @@ def index_document_graph(
                 chunk_index=item.chunk_index,
                 page=item.page_number,
                 sentence=item.sentence,
+                chunk_id=item.chunk_id,
+                confidence=item.confidence,
+                extraction_method=item.extraction_method,
             )
         )
         evidence_added += 1
@@ -1291,6 +1647,16 @@ def get_knowledge_graph(
             for doc_id in entity_docs.get(entity.id, set())
             if doc_id in document_meta
         )
+        aliases: list[str] = []
+        if getattr(entity, "aliases_json", None):
+            try:
+                aliases = [
+                    str(alias)
+                    for alias in json.loads(entity.aliases_json)
+                    if isinstance(alias, str)
+                ]
+            except (json.JSONDecodeError, TypeError):
+                aliases = []
         nodes.append(
             {
                 "id": entity.id,
@@ -1299,6 +1665,8 @@ def get_knowledge_graph(
                 "mention_count": count,
                 "document_count": len(docs_for_entity),
                 "document_ids": docs_for_entity,
+                "aliases": aliases,
+                "confidence": entity.confidence,
             }
         )
     node_ids = {str(node["id"]) for node in nodes}
@@ -1415,8 +1783,18 @@ def get_knowledge_graph(
                     "slide": item.page if is_slide else None,
                     "source_url": meta.get("source_url"),
                     "sentence": item.sentence,
+                    "chunk_id": item.chunk_id,
+                    "confidence": item.confidence,
                 }
             )
+        edge_confidence = max(
+            (
+                float(item.confidence)
+                for item in evidence_items
+                if item.confidence is not None
+            ),
+            default=None,
+        )
         edges.append(
             {
                 "id": relationship.id,
@@ -1425,6 +1803,7 @@ def get_knowledge_graph(
                 "relation": relationship.relation,
                 "evidence_count": evidence_count_by_relationship[relationship_id],
                 "evidence": evidence_payload,
+                "confidence": edge_confidence,
             }
         )
 

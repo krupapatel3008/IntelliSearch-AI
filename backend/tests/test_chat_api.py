@@ -133,6 +133,22 @@ def test_stream_chat_returns_sse_and_persists_messages(client, monkeypatch):
     assert summary["title"] == "Hi there"
 
 
+def test_non_documents_chat_does_not_filter_bracketed_text(client, monkeypatch):
+    fake = FakeLLMClient(("[99", "] remains ordinary chat text."))
+    use_fake_llm(monkeypatch, fake)
+    conversation_id = create_conversation(client)
+
+    response = client.post(
+        f"/api/conversations/{conversation_id}/chat",
+        json={"content": "Discuss this marker", "provider": "openai", "model": "gpt-test"},
+    )
+
+    assert response.status_code == 200, response.text
+    events = parse_sse(response.text)
+    assert events[-1][0] == "done"
+    assert events[-1][1]["message"]["content"] == "[99] remains ordinary chat text."
+
+
 def test_stream_chat_passes_prior_history_to_provider(client, monkeypatch):
     fake = FakeLLMClient(("First answer",))
     use_fake_llm(monkeypatch, fake)

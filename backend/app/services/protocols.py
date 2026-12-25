@@ -34,3 +34,7 @@ class VectorStore(Protocol):
     def get_document_chunks(
         self, *, document_id: str, user_id: int
     ) -> list[VectorSearchResult]: ...
+
+    def get_chunks_by_ids(
+        self, chunk_ids: Sequence[str], *, user_id: int
+    ) -> list[VectorSearchResult]: ...

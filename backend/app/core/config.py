@@ -1,4 +1,5 @@
 import ipaddress
+import math
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -78,6 +79,7 @@ class Settings(BaseSettings):
     rag_top_k: int = 5
     rag_min_similarity: float = 0.25
     rag_max_context_chars: int = 6000
+    graph_rag_enabled: bool = False
 
     ocr_enabled: bool = True
     ocr_language: str = "eng"
@@ -89,6 +91,10 @@ class Settings(BaseSettings):
 
     graph_enabled: bool = True
     graph_max_evidence_per_relationship: int = 20
+    # Conservative model-confidence gates. These are routing thresholds, not
+    # calibrated probabilities: entities default to 0.60 and relationships to 0.70.
+    graph_min_entity_confidence: float = 0.60
+    graph_min_relationship_confidence: float = 0.70
 
     search_provider: str = "tavily"
     tavily_api_key: str = ""
@@ -102,6 +108,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_auth_settings(self) -> "Settings":
+        for name in (
+            "graph_min_entity_confidence",
+            "graph_min_relationship_confidence",
+        ):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be a finite score between 0.0 and 1.0")
         if self.environment.lower() == "production":
             if (
                 "jwt_secret_key" not in self.model_fields_set

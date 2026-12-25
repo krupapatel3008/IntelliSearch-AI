@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.models.document import Document
 from app.services import graph_service
+from app.services.document_graph_lock import document_graph_lock
 from app.services.vector_store import ChromaVectorStore
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,10 @@ class DocumentNotFoundError(Exception):
     def __init__(self, document_id: str) -> None:
         self.document_id = document_id
         super().__init__(f"Document {document_id} not found")
+
+
+class DocumentVectorDeletionError(Exception):
+    pass
 
 
 class UnsupportedFileTypeError(Exception):
@@ -245,8 +250,44 @@ def delete_document(
     vector_store: ChromaVectorStore,
     settings: Settings | None = None,
 ) -> None:
+    from app.services import graph_rebuild_service
+
+    graph_rebuild_service.cancel_rebuild_job(
+        user_id,
+        document_id=document_id,
+    )
+    with document_graph_lock(document_id):
+        _delete_document_locked(
+            db,
+            user_id=user_id,
+            document_id=document_id,
+            vector_store=vector_store,
+            settings=settings,
+        )
+        graph_rebuild_service.cancel_rebuild_job_if_no_documents(
+            db,
+            user_id=user_id,
+        )
+
+
+def _delete_document_locked(
+    db: Session,
+    *,
+    user_id: int,
+    document_id: str,
+    vector_store: ChromaVectorStore,
+    settings: Settings | None = None,
+) -> None:
     settings = settings or get_settings()
     document = get_document(db, user_id, document_id)
+    try:
+        vector_store.delete_document(document.id)
+    except Exception as exc:
+        logger.exception("Could not delete vectors for document %s", document.id)
+        raise DocumentVectorDeletionError(
+            "The document was not deleted because its indexed data could not be removed."
+        ) from exc
+
     try:
         graph_service.delete_document_graph(
             db, document_id=document.id, user_id=user_id, commit=False
@@ -256,25 +297,22 @@ def delete_document(
             "Could not delete graph data for document %s", document.id
         )
         db.rollback()
-    try:
-        vector_store.delete_document(document.id)
-    except Exception:
-        logger.exception("Could not delete vectors for document %s", document.id)
+
     file_path = document_file_path(
         settings.uploads_dir, user_id, document.id, document.file_type
     )
-    try:
-        file_path.unlink(missing_ok=True)
-    except OSError:
-        logger.warning("Could not remove stored upload %s", file_path)
     original = resolve_stored_file(settings.originals_dir, document.original_path)
-    if original is not None:
-        try:
-            original.unlink(missing_ok=True)
-        except OSError:
-            logger.warning("Could not remove stored original %s", original)
     db.delete(document)
     db.commit()
+
+    for stored_file in (file_path, original):
+        if stored_file is None:
+            continue
+        try:
+            stored_file.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove stored document file %s", stored_file)
+
     logger.info("Deleted document %s", document_id)
 
 

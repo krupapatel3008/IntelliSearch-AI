@@ -237,6 +237,124 @@ class TestOpenAICompatibleProvider:
 
 
 class TestOllamaProvider:
+    def test_generate_json_posts_schema_and_returns_content(self):
+        captured: dict = {}
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            captured["body"] = json.loads(request.content)
+            return httpx2.Response(
+                200,
+                json={
+                    "model": "llama3.2",
+                    "message": {
+                        "role": "assistant",
+                        "content": '{"entities":[],"relationships":[]}',
+                    },
+                    "done": True,
+                },
+            )
+
+        provider = OllamaProvider(
+            base_url="http://127.0.0.1:11434",
+            transport=httpx2.MockTransport(handler),
+        )
+
+        async def run() -> str:
+            return await provider.generate_json(
+                sample_messages(),
+                model="llama3.2",
+                format_schema={"type": "object"},
+                temperature=0,
+                num_predict=500,
+            )
+
+        content = asyncio.run(run())
+        assert content == '{"entities":[],"relationships":[]}'
+        assert captured["body"]["stream"] is False
+        assert captured["body"]["format"] == {"type": "object"}
+        assert captured["body"]["options"]["temperature"] == 0
+        assert captured["body"]["options"]["num_predict"] == 500
+        assert captured["body"]["options"]["num_ctx"] == 4096
+
+    def test_generate_json_maps_http_timeout(self):
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            raise httpx2.ReadTimeout("too slow", request=request)
+
+        provider = OllamaProvider(
+            base_url="http://127.0.0.1:11434",
+            transport=httpx2.MockTransport(handler),
+        )
+
+        async def run() -> str:
+            return await provider.generate_json(
+                sample_messages(),
+                model="llama3.2",
+            )
+
+        with pytest.raises(LLMProviderError, match="timed out"):
+            asyncio.run(run())
+
+    def test_generate_json_rejects_empty_response_body(self):
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(200, content=b"")
+
+        provider = OllamaProvider(
+            base_url="http://127.0.0.1:11434",
+            transport=httpx2.MockTransport(handler),
+        )
+
+        async def run() -> str:
+            return await provider.generate_json(
+                sample_messages(),
+                model="llama3.2",
+            )
+
+        with pytest.raises(LLMProviderError, match="malformed structured"):
+            asyncio.run(run())
+
+    def test_generate_json_rejects_missing_message_content(self):
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200,
+                json={"model": "llama3.2", "done": True},
+            )
+
+        provider = OllamaProvider(
+            base_url="http://127.0.0.1:11434",
+            transport=httpx2.MockTransport(handler),
+        )
+
+        async def run() -> str:
+            return await provider.generate_json(
+                sample_messages(),
+                model="llama3.2",
+            )
+
+        with pytest.raises(LLMProviderError, match="empty structured"):
+            asyncio.run(run())
+
+    def test_generate_json_rejects_invalid_json_http_body(self):
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200,
+                content=b"{not-json",
+                headers={"content-type": "application/json"},
+            )
+
+        provider = OllamaProvider(
+            base_url="http://127.0.0.1:11434",
+            transport=httpx2.MockTransport(handler),
+        )
+
+        async def run() -> str:
+            return await provider.generate_json(
+                sample_messages(),
+                model="llama3.2",
+            )
+
+        with pytest.raises(LLMProviderError, match="malformed structured"):
+            asyncio.run(run())
+
     def test_streams_ndjson_chunks(self):
         captured: dict = {}
 

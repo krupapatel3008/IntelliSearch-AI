@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+from copy import deepcopy
+from datetime import timedelta
+from threading import Event, Thread
+
+import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import get_settings
-from app.database.base import Base
+from app.database.base import Base, utcnow
 from app.database.session import get_db, get_session_factory
 from app.main import app
 from app.models.document import Document
@@ -16,7 +21,7 @@ from app.models.graph import (
     GraphRelationship,
 )
 from app.models.user import User
-from app.services import graph_rebuild_service, graph_service
+from app.services import document_service, graph_rebuild_service, graph_service
 from app.services.document_processing import IndexedChunk
 from app.services.email_service import get_email_sender
 from app.services.embedding_service import get_embedding_service
@@ -146,7 +151,28 @@ def test_extract_graph_does_not_fabricate_unclear_relationships():
     )
     names = {entity.name for entity in result.entities.values()}
     assert {"Project Atlas", "Civic Labs"} <= names
-    assert result.relationships == []
+
+
+def test_extract_graph_preserves_passive_relationship_direction():
+    result = extract_graph(
+        [IndexedChunk(0, 1, "FastAPI is used by RAG.")]
+    )
+
+    assert [
+        (relationship.source, relationship.relation, relationship.target)
+        for relationship in result.relationships
+    ] == [("fastapi", "used_by", "rag")]
+
+
+def test_extract_graph_normalizes_equivalent_predicate_labels():
+    result = extract_graph(
+        [IndexedChunk(0, 1, "RAG utilizes embeddings.")]
+    )
+
+    assert [
+        (relationship.source, relationship.relation, relationship.target)
+        for relationship in result.relationships
+    ] == [("rag", "uses", "embeddings")]
 
 
 def test_extract_graph_connects_rag_concepts_only_with_evidence():
@@ -449,6 +475,260 @@ def test_graph_api_filters_by_document_and_handles_missing_document(client):
     assert missing.status_code == 404
 
 
+def test_zero_documents_suppresses_stale_running_job(db_engine):
+    session_factory = sessionmaker(bind=db_engine)
+    job = graph_rebuild_service.RebuildJob(
+        job_id="stale-job",
+        user_id=999,
+        document_id=None,
+        force=True,
+        status="running",
+        total=1,
+    )
+    graph_rebuild_service._jobs[999] = job
+    try:
+        with session_factory() as db:
+            status = graph_rebuild_service.get_graph_status(db, 999)
+        assert status["documents"] == []
+        assert status["job"] is None
+        assert graph_rebuild_service._jobs.get(999) is job
+    finally:
+        graph_rebuild_service._jobs.pop(999, None)
+
+
+def test_status_hides_stale_job_for_completed_document_without_cancelling(
+    client, db_engine
+):
+    response = upload(client, "completed.txt", b"RAG uses embeddings.", "text/plain")
+    assert response.status_code == 201
+    document_id = response.json()["id"]
+    factory = sessionmaker(bind=db_engine)
+    with factory() as db:
+        document = db.get(Document, document_id)
+        assert document is not None
+        document.graph_status = "completed"
+        db.commit()
+
+    stale_at = utcnow() - timedelta(
+        seconds=graph_rebuild_service.GRAPH_JOB_STARTUP_GRACE_SECONDS + 1
+    )
+    job = graph_rebuild_service.RebuildJob(
+        job_id="stale-completed-document-job",
+        user_id=1,
+        document_id=document_id,
+        force=True,
+        current_document="completed.txt",
+        current_document_id=document_id,
+        last_activity_at=stale_at,
+    )
+    graph_rebuild_service._jobs[1] = job
+    try:
+        with factory() as db:
+            status = graph_rebuild_service.get_graph_status(db, 1)
+        assert status["job"] is None
+        assert status["documents"][0]["graph_status"] == "completed"
+        assert graph_rebuild_service._jobs.get(1) is job
+        assert job.status == "running"
+        api_status = client.get("/api/graph/status")
+        assert api_status.status_code == 200, api_status.text
+        assert api_status.json()["job"] is None
+        assert graph_rebuild_service._jobs.get(1) is job
+
+        job.current_document = None
+        job.current_document_id = None
+        job.last_activity_at = utcnow()
+        with factory() as db:
+            queued_status = graph_rebuild_service.get_graph_status(db, 1)
+        assert queued_status["job"]["job_id"] == job.job_id
+    finally:
+        graph_rebuild_service._jobs.pop(1, None)
+
+
+def test_status_preserves_running_job_for_processing_document(client, db_engine):
+    response = upload(client, "processing.txt", b"RAG uses embeddings.", "text/plain")
+    assert response.status_code == 201
+    document_id = response.json()["id"]
+    factory = sessionmaker(bind=db_engine)
+    with factory() as db:
+        document = db.get(Document, document_id)
+        assert document is not None
+        document.graph_status = "processing"
+        db.commit()
+
+    stale_at = utcnow() - timedelta(
+        seconds=graph_rebuild_service.GRAPH_JOB_STARTUP_GRACE_SECONDS + 1
+    )
+    job = graph_rebuild_service.RebuildJob(
+        job_id="active-processing-document-job",
+        user_id=1,
+        document_id=document_id,
+        force=True,
+        current_document="processing.txt",
+        current_document_id=document_id,
+        last_activity_at=stale_at,
+    )
+    graph_rebuild_service._jobs[1] = job
+    try:
+        with factory() as db:
+            status = graph_rebuild_service.get_graph_status(db, 1)
+        assert status["job"]["job_id"] == job.job_id
+        assert status["documents"][0]["graph_status"] == "processing"
+        assert "_last_activity_at" not in status["job"]
+        assert "_current_document_id" not in status["job"]
+        assert graph_rebuild_service._jobs.get(1) is job
+        api_status = client.get("/api/graph/status")
+        assert api_status.status_code == 200, api_status.text
+        assert api_status.json()["job"]["job_id"] == job.job_id
+        assert graph_rebuild_service._jobs.get(1) is job
+    finally:
+        graph_rebuild_service._jobs.pop(1, None)
+
+
+def test_status_hides_missing_document_job_without_cancelling(client, db_engine):
+    response = upload(client, "remaining.txt", b"RAG uses embeddings.", "text/plain")
+    assert response.status_code == 201
+    factory = sessionmaker(bind=db_engine)
+    stale_at = utcnow() - timedelta(
+        seconds=graph_rebuild_service.GRAPH_JOB_STARTUP_GRACE_SECONDS + 1
+    )
+    job = graph_rebuild_service.RebuildJob(
+        job_id="deleted-target-job",
+        user_id=1,
+        document_id="deleted-document-id",
+        force=True,
+        current_document="deleted.txt",
+        current_document_id="deleted-document-id",
+        last_activity_at=stale_at,
+    )
+    graph_rebuild_service._jobs[1] = job
+    try:
+        with factory() as db:
+            status = graph_rebuild_service.get_graph_status(db, 1)
+        assert status["job"] is None
+        assert status["documents"][0]["id"] == response.json()["id"]
+        assert graph_rebuild_service._jobs.get(1) is job
+    finally:
+        graph_rebuild_service._jobs.pop(1, None)
+
+
+def test_status_preserves_active_bulk_job_and_hides_stale_bulk_job(
+    client, db_engine
+):
+    response = upload(client, "bulk.txt", b"RAG uses embeddings.", "text/plain")
+    assert response.status_code == 201
+    document_id = response.json()["id"]
+    factory = sessionmaker(bind=db_engine)
+    stale_at = utcnow() - timedelta(
+        seconds=graph_rebuild_service.GRAPH_JOB_STARTUP_GRACE_SECONDS + 1
+    )
+    job = graph_rebuild_service.RebuildJob(
+        job_id="bulk-job",
+        user_id=1,
+        document_id=None,
+        force=True,
+        current_document="bulk.txt",
+        current_document_id=document_id,
+        last_activity_at=stale_at,
+    )
+    graph_rebuild_service._jobs[1] = job
+    try:
+        with factory() as db:
+            document = db.get(Document, document_id)
+            assert document is not None
+            document.graph_status = "completed"
+            db.commit()
+        with factory() as db:
+            stale_status = graph_rebuild_service.get_graph_status(db, 1)
+        assert stale_status["job"] is None
+        assert graph_rebuild_service._jobs.get(1) is job
+
+        with factory() as db:
+            document = db.get(Document, document_id)
+            assert document is not None
+            document.graph_status = "processing"
+            db.commit()
+        with factory() as db:
+            active_status = graph_rebuild_service.get_graph_status(db, 1)
+        assert active_status["job"]["job_id"] == job.job_id
+        assert graph_rebuild_service._jobs.get(1) is job
+    finally:
+        graph_rebuild_service._jobs.pop(1, None)
+
+
+def test_graph_status_does_not_expose_another_users_job(client, db_engine):
+    response = upload(client, "owned.txt", b"RAG uses embeddings.", "text/plain")
+    assert response.status_code == 201
+    document_id = response.json()["id"]
+    factory = sessionmaker(bind=db_engine)
+    job = graph_rebuild_service.RebuildJob(
+        job_id="other-user-job",
+        user_id=999,
+        document_id=document_id,
+        force=True,
+    )
+    graph_rebuild_service._jobs[999] = job
+    try:
+        with factory() as db:
+            status = graph_rebuild_service.get_graph_status(db, 1)
+        assert status["job"] is None
+        assert graph_rebuild_service._jobs.get(999) is job
+    finally:
+        graph_rebuild_service._jobs.pop(999, None)
+
+
+def test_delete_document_cancels_only_matching_running_job(client, db_engine):
+    response = upload(client, "delete-me.txt", b"RAG uses embeddings.", "text/plain")
+    assert response.status_code == 201
+    document_id = response.json()["id"]
+
+    first_job = graph_rebuild_service.RebuildJob(
+        job_id="first-job",
+        user_id=1,
+        document_id=document_id,
+        force=True,
+    )
+    graph_rebuild_service._jobs[1] = first_job
+    other_job = graph_rebuild_service.RebuildJob(
+        job_id="other-job",
+        user_id=2,
+        document_id="other-document",
+        force=True,
+    )
+    graph_rebuild_service._jobs[2] = other_job
+    try:
+        assert client.delete(f"/api/documents/{document_id}").status_code == 204
+        assert graph_rebuild_service._jobs.get(1) is first_job
+        assert first_job.cancel_event.is_set()
+        assert graph_rebuild_service._jobs.get(2) is other_job
+    finally:
+        graph_rebuild_service._jobs.pop(1, None)
+        graph_rebuild_service._jobs.pop(2, None)
+
+
+def test_delete_all_documents_cancels_running_all_document_job(client, db_engine):
+    response = upload(client, "only.txt", b"RAG uses embeddings.", "text/plain")
+    assert response.status_code == 201
+    document_id = response.json()["id"]
+    job = graph_rebuild_service.RebuildJob(
+        job_id="all-documents-job",
+        user_id=1,
+        document_id=None,
+        force=True,
+    )
+    graph_rebuild_service._jobs[1] = job
+    try:
+        assert client.delete(f"/api/documents/{document_id}").status_code == 204
+        assert graph_rebuild_service._jobs.get(1) is job
+        assert job.cancel_event.is_set()
+        session_factory = sessionmaker(bind=db_engine)
+        with session_factory() as db:
+            status = graph_rebuild_service.get_graph_status(db, 1)
+        assert status["documents"] == []
+        assert status["job"] is None
+    finally:
+        graph_rebuild_service._jobs.pop(1, None)
+
+
 def test_document_deletion_cleans_up_associated_graph_data(
     client, db_engine, fake_vector_store
 ):
@@ -699,6 +979,112 @@ def test_reindexing_document_graph_does_not_create_duplicates(
     assert after["stats"] == before["stats"]
 
 
+def test_document_graph_cleanup_uses_bounded_queries_and_preserves_shared_evidence(
+    client, db_engine
+):
+    target = upload(client, "cleanup-target.txt", b"Plain target note.", "text/plain")
+    other = upload(client, "cleanup-other.txt", b"Plain other note.", "text/plain")
+    assert target.status_code == 201
+    assert other.status_code == 201
+    target_id = target.json()["id"]
+    other_id = other.json()["id"]
+    session_factory = sessionmaker(bind=db_engine)
+
+    with session_factory() as db:
+        target_document = db.get(Document, target_id)
+        assert target_document is not None
+        user_id = target_document.user_id
+        entities = [
+            GraphEntity(
+                user_id=user_id,
+                name=f"Entity {index}",
+                normalized_name=f"entity-{index}",
+                entity_type="concept",
+            )
+            for index in range(8)
+        ]
+        db.add_all(entities)
+        db.flush()
+        relationships = [
+            GraphRelationship(
+                user_id=user_id,
+                source_entity_id=entities[index].id,
+                target_entity_id=entities[index + 1].id,
+                relation="supports",
+            )
+            for index in range(7)
+        ]
+        db.add_all(relationships)
+        db.flush()
+        db.add_all(
+            [
+                GraphEvidence(
+                    relationship_id=relationship.id,
+                    document_id=target_id,
+                    chunk_index=index,
+                    sentence=f"Target evidence {index}.",
+                )
+                for index, relationship in enumerate(relationships)
+            ]
+        )
+        db.add(
+            GraphEvidence(
+                relationship_id=relationships[0].id,
+                document_id=other_id,
+                chunk_index=0,
+                sentence="Other document evidence.",
+            )
+        )
+        db.add_all(
+            [
+                GraphEntityMention(
+                    entity_id=entity.id,
+                    document_id=target_id,
+                    chunk_index=index,
+                )
+                for index, entity in enumerate(entities)
+            ]
+        )
+        db.add_all(
+            [
+                GraphEntityMention(
+                    entity_id=entities[index].id,
+                    document_id=other_id,
+                    chunk_index=0,
+                )
+                for index in (0, 1)
+            ]
+        )
+        db.commit()
+
+        select_count = 0
+
+        def count_select(_connection, _cursor, statement, _parameters, _context, _many):
+            nonlocal select_count
+            if statement.lstrip().upper().startswith("SELECT"):
+                select_count += 1
+
+        event.listen(db_engine, "before_cursor_execute", count_select)
+        try:
+            result = graph_service.delete_document_graph(
+                db,
+                document_id=target_id,
+                user_id=user_id,
+                commit=False,
+            )
+        finally:
+            event.remove(db_engine, "before_cursor_execute", count_select)
+
+        assert result == {"relationships_removed": 6, "entities_removed": 6}
+        assert select_count <= 5
+        assert db.scalar(
+            select(GraphEvidence).where(GraphEvidence.document_id == target_id)
+        ) is None
+        assert db.scalar(
+            select(GraphEvidence).where(GraphEvidence.document_id == other_id)
+        ) is not None
+
+
 def _run_document_graph_rebuild(
     *,
     db_engine,
@@ -734,6 +1120,248 @@ def _run_document_graph_rebuild(
         settings=settings,
     )
     return job
+
+
+def _start_blocked_graph_rebuild(
+    *,
+    document_ids: list[str],
+    db_engine,
+    fake_embedder,
+    fake_vector_store,
+    monkeypatch,
+    single_document: bool,
+):
+    session_factory = sessionmaker(
+        bind=db_engine, autoflush=False, expire_on_commit=False
+    )
+    with session_factory() as db:
+        document = db.get(Document, document_ids[0])
+        assert document is not None
+        user_id = document.user_id
+        job, targets = graph_rebuild_service.prepare_rebuild(
+            db,
+            user_id=user_id,
+            document_id=document_ids[0] if single_document else None,
+            force=True,
+        )
+
+    extraction_started = Event()
+    finish_extraction = Event()
+
+    def blocked_extraction(chunks, **_kwargs):
+        extraction_started.set()
+        assert finish_extraction.wait(timeout=5)
+        return graph_service.extract_graph(chunks)
+
+    monkeypatch.setattr(
+        graph_service, "extract_graph_semantic_or_regex", blocked_extraction
+    )
+    settings = get_settings()
+    monkeypatch.setattr(settings, "graph_enabled", True)
+    worker = Thread(
+        target=graph_rebuild_service.run_rebuild_job,
+        kwargs={
+            "job": job,
+            "targets": targets,
+            "user_id": user_id,
+            "session_factory": session_factory,
+            "embedder": fake_embedder,
+            "vector_store": fake_vector_store,
+            "settings": settings,
+        },
+    )
+    worker.start()
+    assert extraction_started.wait(timeout=5)
+    return job, user_id, worker, finish_extraction, session_factory
+
+
+@pytest.mark.parametrize("single_document", [True, False], ids=["single", "bulk"])
+def test_active_rebuild_cancellation_keeps_job_guard_until_worker_exits(
+    client,
+    db_engine,
+    fake_embedder,
+    fake_vector_store,
+    monkeypatch,
+    single_document,
+):
+    uploaded_ids = []
+    for filename in ("cancel-one.txt", "cancel-two.txt"):
+        response = upload(
+            client,
+            filename,
+            f"RAG uses ChromaDB. {filename}".encode(),
+            "text/plain",
+        )
+        assert response.status_code == 201, response.text
+        uploaded_ids.append(response.json()["id"])
+
+    if single_document:
+        uploaded_ids = uploaded_ids[:1]
+    baseline_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
+    with baseline_factory() as db:
+        evidence_before = {
+            document_id: set(
+                db.scalars(
+                    select(GraphEvidence.id).where(
+                        GraphEvidence.document_id == document_id
+                    )
+                )
+            )
+            for document_id in uploaded_ids
+        }
+        graph_status_before = {
+            document_id: db.get(Document, document_id).graph_status
+            for document_id in uploaded_ids
+        }
+    job, user_id, worker, finish_extraction, session_factory = (
+        _start_blocked_graph_rebuild(
+            document_ids=uploaded_ids,
+            db_engine=db_engine,
+            fake_embedder=fake_embedder,
+            fake_vector_store=fake_vector_store,
+            monkeypatch=monkeypatch,
+            single_document=single_document,
+        )
+    )
+    try:
+        active_document_id = job.current_document_id
+        assert active_document_id in uploaded_ids
+        assert graph_rebuild_service.cancel_rebuild_job(
+            user_id, document_id=active_document_id
+        )
+        assert job.cancel_event.is_set()
+        assert graph_rebuild_service._jobs[user_id] is job
+        with session_factory() as db:
+            with pytest.raises(graph_rebuild_service.GraphRebuildConflictError):
+                graph_rebuild_service.prepare_rebuild(
+                    db,
+                    user_id=user_id,
+                    document_id=active_document_id,
+                    force=True,
+                )
+    finally:
+        finish_extraction.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert job.status == "cancelled"
+    assert job.failed == 0
+    assert job.succeeded == 0
+    assert job.skipped == 1
+    with session_factory() as db:
+        assert {
+            document_id: set(
+                db.scalars(
+                    select(GraphEvidence.id).where(
+                        GraphEvidence.document_id == document_id
+                    )
+                )
+            )
+            for document_id in uploaded_ids
+        } == evidence_before
+        assert all(
+            db.get(Document, document_id).graph_status
+            == graph_status_before[document_id]
+            for document_id in uploaded_ids
+        )
+        restarted, _ = graph_rebuild_service.prepare_rebuild(
+            db,
+            user_id=user_id,
+            document_id=uploaded_ids[0] if single_document else None,
+            force=True,
+        )
+        assert restarted is not job
+    graph_rebuild_service._jobs.pop(user_id, None)
+
+
+@pytest.mark.parametrize("single_document", [True, False], ids=["single", "bulk"])
+def test_document_deletion_racing_active_rebuild_cannot_recreate_graph(
+    client,
+    db_engine,
+    fake_embedder,
+    fake_vector_store,
+    monkeypatch,
+    single_document,
+):
+    uploaded_ids = []
+    for filename in ("delete-race-one.txt", "delete-race-two.txt"):
+        response = upload(
+            client,
+            filename,
+            f"RAG uses ChromaDB. {filename}".encode(),
+            "text/plain",
+        )
+        assert response.status_code == 201, response.text
+        uploaded_ids.append(response.json()["id"])
+    if single_document:
+        uploaded_ids = uploaded_ids[:1]
+
+    job, user_id, worker, finish_extraction, session_factory = (
+        _start_blocked_graph_rebuild(
+            document_ids=uploaded_ids,
+            db_engine=db_engine,
+            fake_embedder=fake_embedder,
+            fake_vector_store=fake_vector_store,
+            monkeypatch=monkeypatch,
+            single_document=single_document,
+        )
+    )
+    deleted_document_id = job.current_document_id
+    assert deleted_document_id in uploaded_ids
+    deletion_done = Event()
+    deletion_errors: list[Exception] = []
+
+    def delete_target() -> None:
+        try:
+            with session_factory() as db:
+                document_service.delete_document(
+                    db,
+                    user_id,
+                    deleted_document_id,
+                    fake_vector_store,
+                )
+        except Exception as exc:
+            deletion_errors.append(exc)
+        finally:
+            deletion_done.set()
+
+    deletion_worker = Thread(target=delete_target)
+    deletion_worker.start()
+    try:
+        assert job.cancel_event.wait(timeout=5)
+        assert not deletion_done.is_set()
+        assert graph_rebuild_service._jobs[user_id] is job
+        with session_factory() as db:
+            with pytest.raises(graph_rebuild_service.GraphRebuildConflictError):
+                graph_rebuild_service.prepare_rebuild(
+                    db,
+                    user_id=user_id,
+                    document_id=None if not single_document else deleted_document_id,
+                    force=True,
+                )
+    finally:
+        finish_extraction.set()
+        worker.join(timeout=5)
+        deletion_worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert not deletion_worker.is_alive()
+    assert deletion_done.is_set()
+    assert deletion_errors == []
+    assert job.status == "cancelled"
+    with session_factory() as db:
+        assert db.get(Document, deleted_document_id) is None
+        assert db.scalar(
+            select(GraphEvidence).where(
+                GraphEvidence.document_id == deleted_document_id
+            )
+        ) is None
+        assert db.scalar(
+            select(GraphEntityMention).where(
+                GraphEntityMention.document_id == deleted_document_id
+            )
+        ) is None
+    graph_rebuild_service._jobs.pop(user_id, None)
 
 
 def test_failed_graph_rebuild_preserves_existing_document_contribution(
@@ -786,6 +1414,52 @@ def test_failed_graph_rebuild_preserves_existing_document_contribution(
     )
     assert document_status["graph_status"] == "failed"
     assert document_status["graph_error"] == "Synthetic rebuild failure."
+
+
+def test_missing_stored_chunks_fail_without_reindexing_or_changing_vectors(
+    client,
+    db_engine,
+    fake_embedder,
+    fake_vector_store,
+    monkeypatch,
+):
+    response = upload(
+        client,
+        "missing-stored-chunks.txt",
+        b"RAG uses embeddings.",
+        "text/plain",
+    )
+    assert response.status_code == 201, response.text
+    document_id = response.json()["id"]
+    vectors_before = deepcopy(fake_vector_store.chunks)
+    deleted_documents_before = list(fake_vector_store.deleted_documents)
+    embedded_texts_before = list(fake_embedder.embedded_texts)
+    graph_before = client.get(
+        "/api/graph", params={"document_id": document_id}
+    ).json()
+
+    monkeypatch.setattr(
+        graph_rebuild_service,
+        "_load_chunks_from_vector_store",
+        lambda *_args, **_kwargs: [],
+    )
+    job = _run_document_graph_rebuild(
+        db_engine=db_engine,
+        document_id=document_id,
+        fake_embedder=fake_embedder,
+        fake_vector_store=fake_vector_store,
+        monkeypatch=monkeypatch,
+    )
+
+    assert job.status == "failed"
+    assert job.failed == 1
+    assert "preserve the document's existing vectors" in job.errors[0]["error"]
+    assert fake_vector_store.chunks == vectors_before
+    assert fake_vector_store.deleted_documents == deleted_documents_before
+    assert fake_embedder.embedded_texts == embedded_texts_before
+    assert client.get(
+        "/api/graph", params={"document_id": document_id}
+    ).json() == graph_before
 
 
 def test_successful_graph_rebuild_replaces_only_target_document_and_is_idempotent(
