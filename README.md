@@ -1,82 +1,127 @@
 # IntelliSearch AI
 
-## Research that connects the dots.
+> Research that connects the dots.
 
-Your AI-powered workspace for documents, intelligent search, conversations, and connected knowledge.
+An AI-powered workspace for document research. Upload files, search their
+content semantically, ask citation-grounded questions, and explore
+source-supported relationships in a knowledge graph.
 
-IntelliSearch AI brings a personal document library and AI research tools together. Ask questions across your files, find related ideas with semantic search, and trace answers back to their source material instead of relying on unsupported responses.
+**Built with:** React 19, TypeScript, FastAPI, SQLite, ChromaDB, Sentence
+Transformers, and local Ollama (`llama3.2`) by default.
+
+## Overview
+
+IntelliSearch AI combines document management, semantic search, retrieval-
+augmented generation (RAG), and knowledge graph exploration in one workspace.
+Local Ollama and embedding models are the defaults; optional hosted providers,
+web search, and SMTP can be configured when needed.
+
+## Key Features
+
+- **Document library:** Upload PDF, TXT, DOCX, PPT, PPTX, PNG, JPG, JPEG, and
+  WEBP files up to 20 MB each; empty files are rejected. Legacy PPT files are
+  converted to PPTX with LibreOffice before extraction.
+- **RAG chat:** Ask questions over ready documents and inspect source citations.
+- **Semantic search:** Find related passages using vector similarity.
+- **Knowledge graph:** Explore a bounded, entity-first graph with directional
+  relationships and source evidence. Document nodes can be shown optionally.
+- **Graph-enhanced retrieval:** Optionally add bounded, evidence-verified graph
+  chunks to Documents-mode retrieval; disabled by default.
+- **Authentication and accounts:** Email-verified registration, password and
+  email-code sign-in, password reset, profile, and account settings.
+- **Conversation history and web search:** Manage previous conversations and
+  optionally supplement research with Tavily results.
+- **Responsive interface:** Light and dark themes for desktop and mobile.
 
 ## Application Screenshots
 
-### Authentication
-| Login | Signup |
-|---|---|
-| ![Login](docs/screenshots/login.png) | ![Signup](docs/screenshots/signup.png) |
+### Main workspace
 
-### Main Workspace
-| Dashboard | Chat | Semantic Search |
-|---|---|---|
-| ![Dashboard](docs/screenshots/dashboard.png) | ![Chat](docs/screenshots/chat.png) | ![Semantic Search](docs/screenshots/semantic-search.png) |
+<p align="center">
+  <img src="docs/screenshots/dashboard.png" width="32%" alt="IntelliSearch AI dashboard with workspace activity">
+  <img src="docs/screenshots/chat.png" width="32%" alt="Document research chat with cited sources">
+  <img src="docs/screenshots/semantic-search.png" width="32%" alt="Semantic search results across documents">
+</p>
 
-### Documents and Knowledge
-| Documents | Knowledge Graph |
-|---|---|
-| ![Documents](docs/screenshots/documents.png) | ![Knowledge Graph](docs/screenshots/knowledge-graph.png) |
+<p align="center">
+  <img src="docs/screenshots/documents.png" width="48%" alt="Document library and processing status">
+  <img src="docs/screenshots/knowledge-graph.png" width="48%" alt="Knowledge graph with entities and relationships">
+</p>
 
-### Account
-| Profile | Settings |
-|---|---|
-| ![Profile](docs/screenshots/profile.png) | ![Settings](docs/screenshots/settings.png) |
+### Account screens
 
-## Features
+<p align="center">
+  <img src="docs/screenshots/login.png" width="48%" alt="IntelliSearch AI login screen">
+  <img src="docs/screenshots/signup.png" width="48%" alt="IntelliSearch AI signup screen">
+</p>
 
-- **Secure multi-user authentication:** Email-verified registration, password sign-in, passwordless email-code login, and password reset.
-- **Profile and account settings:** Manage account details and workspace preferences.
-- **Document management:** Upload, process, browse, and open supported documents.
-- **RAG chat with citations:** Ask questions grounded in relevant document passages and inspect source references.
-- **Semantic search:** Discover conceptually related passages across indexed documents.
-- **Interactive knowledge graph:** Explore a bounded entity-first graph with directional relationship edges and source evidence; source-document nodes are optional.
-- **Conversation history:** Return to and manage previous conversations.
-- **Optional web search:** Use Tavily to supplement document-based answers with web sources.
-- **Responsive interface:** Light and dark themes across desktop and mobile layouts.
+<p align="center">
+  <img src="docs/screenshots/profile.png" width="48%" alt="Account profile settings">
+  <img src="docs/screenshots/settings.png" width="48%" alt="Workspace settings">
+</p>
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Browser["React + TypeScript frontend"] -->|"JSON, uploads, streamed responses"| API["FastAPI API"]
+    Browser["React + TypeScript frontend"] -->|"JSON, uploads, SSE"| API["FastAPI API"]
     API --> DB[("SQLite")]
     API --> Files["Local document storage"]
     API --> Vectors[("ChromaDB")]
-    API --> Embed["Sentence Transformers embeddings"]
-    API --> Ollama["Ollama + Llama 3.2<br/>default local LLM"]
-    API -. optional .-> CloudLLM["OpenAI-compatible LLM"]
+    API --> Embed["Sentence Transformers"]
+    API --> Ollama["Ollama + llama3.2 (default)"]
+    API -. optional .-> HostedLLM["OpenAI-compatible LLM"]
     API -. optional .-> Tavily["Tavily web search"]
     API -. optional .-> SMTP["SMTP email delivery"]
-    API -. scanned documents .-> OCR["Tesseract OCR"]
+    API -. OCR .-> Tesseract["Tesseract"]
 ```
 
-In local development, Vite proxies `/api` requests to FastAPI. The backend coordinates authentication, document processing, retrieval, chat, search, and graph operations. SQLite stores application records, ChromaDB stores searchable vectors, and uploaded files are kept in backend storage. The embedding model and default Ollama model run locally; optional integrations make external requests when enabled.
+Vite proxies `/api` requests to FastAPI during local development. SQLite stores
+application records, ChromaDB stores document vectors, and uploaded originals
+and staged files use backend storage. The default LLM and embedding model run
+locally; optional integrations can make external requests.
 
-For more detail, see [Architecture](docs/ARCHITECTURE.md), [RAG pipeline](docs/RAG_PIPELINE.md), and [Database](docs/DATABASE.md).
+## RAG Pipeline
 
-## Technology stack
+1. The backend extracts text from supported files. Tesseract handles image
+   uploads, eligible scanned PDF pages, and images embedded in PPTX slides.
+   Legacy PPT files are converted to PPTX with LibreOffice.
+2. Text is split into overlapping chunks and embedded locally with
+   `all-MiniLM-L6-v2`; vectors and metadata are stored in ChromaDB.
+3. Documents-mode retrieval is scoped to the signed-in user's ready documents.
+   It combines vector similarity with lexical overlap, then builds a bounded
+   context and server-generated source citations.
+4. Knowledge graph extraction uses structured output from local Ollama,
+   evidence validation, and a conservative regex fallback. Unsupported
+   relationships are rejected.
+5. Optional `GRAPH_RAG_ENABLED=true` retrieval adds bounded, one-hop graph
+   evidence after verifying its document ownership, chunk identity, and source
+   text. It falls back to vector-only retrieval if graph retrieval fails.
 
-- **Frontend:** React, TypeScript, Vite, Tailwind CSS, React Router, and React Flow.
+See the [RAG pipeline guide](docs/RAG_PIPELINE.md) for details and limitations.
+
+## Technology Stack
+
+- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS, React Router, and
+  React Flow.
 - **Backend:** Python, FastAPI, SQLAlchemy, and SQLite.
-- **Retrieval and storage:** Sentence Transformers, ChromaDB, and local document storage.
-- **AI and integrations:** Ollama with Llama 3.2 by default; optional OpenAI-compatible models, Tavily web search, SMTP email, and Tesseract OCR.
+- **Search and storage:** Sentence Transformers, ChromaDB, and local file
+  storage.
+- **AI and integrations:** Ollama (`llama3.2`) by default; optional
+  OpenAI-compatible providers, Tavily, SMTP, and Tesseract OCR.
 
-## Run locally
+## Installation and Setup
 
-### Prerequisites
+### Requirements
 
-- Python 3.11 or newer (recommended; the dependency manifest does not declare a project-wide minimum)
-- Node.js `^20.19.0` or `>=22.12.0` and npm
-- [Ollama](https://ollama.com/) and the `llama3.2` model for local AI chat
-- Tesseract OCR only if you need OCR for scanned PDFs or image uploads
+- Python 3.11 or newer (recommended; the dependency manifest does not declare
+  a project-wide minimum).
+- Node.js `^20.19.0` or `>=22.12.0` and npm.
+- Ollama and the `llama3.2` model for local LLM features.
+- Tesseract only if OCR is needed for scanned PDFs, image uploads, or images
+  embedded in PPTX slides. Legacy PPT conversion requires LibreOffice.
 
-### 1. Configure the backend
+### Configure the backend
 
 From the repository root:
 
@@ -88,9 +133,7 @@ pip install -r requirements.txt
 cp -n .env.example .env
 ```
 
-`backend/.env.example` contains placeholders and safe defaults. Add real values only to the untracked `backend/.env` file when enabling optional services; never put secrets in frontend variables or source control. See [Environment configuration](#environment-configuration).
-
-### 2. Start Ollama
+### Start Ollama
 
 In a separate terminal, install Ollama for your platform, then run:
 
@@ -99,11 +142,12 @@ ollama serve
 ollama pull llama3.2
 ```
 
-Ollama is the default LLM provider. The backend can start without it, but AI generation requires an available provider and model.
+The backend can start without Ollama, but LLM generation requires an available
+provider and model.
 
-### 3. Start the backend
+### Start the backend
 
-In a terminal from the repository root:
+In another terminal from the repository root:
 
 ```bash
 cd backend
@@ -111,9 +155,10 @@ source .venv/bin/activate
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-The API is at `http://127.0.0.1:8000`; interactive API documentation is at `http://127.0.0.1:8000/docs`.
+The API is available at `http://127.0.0.1:8000`; interactive API
+documentation is at `http://127.0.0.1:8000/docs`.
 
-### 4. Start the frontend
+### Start the frontend
 
 In another terminal from the repository root:
 
@@ -123,27 +168,43 @@ npm ci
 npm run dev
 ```
 
-Open the local URL printed by Vite, typically `http://localhost:5173`. The development proxy forwards `/api` to the backend.
+Open the URL printed by Vite, typically `http://localhost:5173`. The
+development proxy forwards `/api` requests to the backend.
 
-## Environment configuration
+## Environment Configuration
 
-Copy `backend/.env.example` to `backend/.env`; configure only the integrations you plan to use.
+Copy `backend/.env.example` to `backend/.env`. The template contains active
+development values and commented examples for optional settings. Values in
+`backend/.env` override application defaults.
 
-| Purpose | Configuration |
-|---|---|
-| Email verification, email-code login, and password reset | SMTP host, port, username, password, and sender address. `SMTP_FROM_NAME` defaults to `IntelliSearch AI`. |
-| Web search | `TAVILY_API_KEY` enables Tavily web search. |
-| Alternative LLM | Ollama is the default. Optional OpenAI or OpenAI-compatible providers use their respective provider, model, base URL, and API-key settings. |
-| Session signing | Development creates a temporary signing key. Production requires a persistent `JWT_SECRET_KEY` of at least 32 characters and valid public `CORS_ORIGINS`. |
-| Frontend API origin | `VITE_API_BASE_URL` is only needed when the frontend is served from a different origin; it is not needed for the default Vite proxy. |
-| OCR | Install Tesseract and configure its executable only if OCR is required. |
-| Optional graph-enhanced Documents-mode retrieval | Set `GRAPH_RAG_ENABLED=true` to enable bounded, evidence-verified graph chunks; it is disabled by default and falls back to vector-only retrieval on graph errors. |
+Its active LLM entries are `LLM_PROVIDER=ollama`,
+`OLLAMA_BASE_URL=http://localhost:11434`, and `OLLAMA_MODEL=llama3.2`. The
+template documents graph settings as comments (`# GRAPH_ENABLED=true`,
+`# GRAPH_RAG_ENABLED=false`); application defaults match these values. Graph
+extraction is enabled by default, while graph-enhanced RAG is disabled by
+default.
 
-SMTP is optional for starting the application, but email-based verification and recovery require working SMTP configuration. Keep all credentials in the backend environment file; no secret values belong in this README.
+| Purpose | Relevant settings |
+| --- | --- |
+| Optional hosted LLM | Uncomment and configure the relevant `OPENAI_*` or `OPENAI_COMPATIBLE_*` settings and select the provider. |
+| Email verification and recovery | SMTP settings are optional; configure `SMTP_HOST`, `SMTP_FROM_EMAIL`, and, when required, matching `SMTP_USERNAME` and `SMTP_PASSWORD`. |
+| Web search | Configure `TAVILY_API_KEY` to use Tavily. |
+| Production sessions | Set a persistent `JWT_SECRET_KEY` of at least 32 characters; the template's development key behavior is not suitable for production. |
+| Upload limit | `MAX_UPLOAD_SIZE_MB` is an optional override; the default is 20 MB per file. |
+| OCR | Install Tesseract; `OCR_ENABLED` and `TESSERACT_CMD` are optional settings. |
+| Graph | `GRAPH_ENABLED` and `GRAPH_RAG_ENABLED` are optional settings; their defaults are `true` and `false`, respectively. |
+| Storage overrides | `DATABASE_URL`, `UPLOADS_DIR`, and `CHROMA_DIR` are optional settings. |
 
-## Tests and verification
+`VITE_API_BASE_URL` is a frontend build-time override, not a setting in the
+backend template; it is unnecessary with the default Vite development proxy.
+Development generates a temporary session-signing key. Production also
+requires valid `CORS_ORIGINS`. SMTP is optional for starting the app, but email
+features require working SMTP configuration. Keep credentials in
+`backend/.env`, not in frontend variables, the README, or source control.
 
-Run the backend tests with the backend virtual environment active:
+## Testing and Verification
+
+Run backend tests:
 
 ```bash
 cd backend
@@ -151,7 +212,7 @@ source .venv/bin/activate
 python -m pytest -q
 ```
 
-Run frontend tests, TypeScript checks, and the production build:
+Run frontend tests, type checking, and the production build:
 
 ```bash
 cd frontend
@@ -160,23 +221,13 @@ npm run typecheck
 npm run build
 ```
 
-Latest available verification: **70 focused backend tests passed; the full
-backend suite passed 288 tests.** The focused Knowledge Graph page suite passed
-20 tests; frontend TypeScript checks and the production build passed. Tests
-used isolated fixtures; no real user documents, graph rebuilds, reindexing, or
-Chroma data were used or modified.
+Previously completed verification (not rerun for this README update): **70
+focused backend tests passed; the full backend suite passed 288 tests.** The
+focused Knowledge Graph page suite passed 20 tests; TypeScript checks and the
+production build passed. Backend tests used isolated fixtures; no real user
+documents, graph rebuilds, reindexing, or Chroma data were modified.
 
-## Security and privacy
-
-- Passwords are hashed with Argon2id. Sessions use HttpOnly cookies and CSRF protection.
-- Passwords must be at least 12 characters and include an uppercase letter, a number, and a special character.
-- User-owned records and vector searches are scoped by user identity.
-- Local Ollama and local embeddings are the default, so document content does not need to be sent to a hosted LLM for the default setup.
-- Optional hosted LLMs and web search make requests to their providers. Email verification and recovery use the configured SMTP provider.
-- Database, uploaded-file, and vector-store locations default to backend storage directories. Protect these files and configure backups appropriate to your environment.
-- `.gitignore` excludes environment files, local databases, uploads, vector data, and backups. Never commit credentials or private user data.
-
-## Project structure
+## Project Structure
 
 ```text
 backend/
@@ -184,19 +235,62 @@ backend/
   tests/               Backend tests
 frontend/
   src/                 React pages, components, hooks, and API client
-docs/                  Architecture and implementation notes
+docs/                  Architecture, database, and implementation guides
 ```
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [RAG pipeline](docs/RAG_PIPELINE.md)
+- [Database](docs/DATABASE.md)
+- [Demo guide](docs/DEMO_GUIDE.md)
+
+## Security and Privacy
+
+- Passwords are hashed with Argon2id; sessions use HttpOnly cookies and CSRF
+  protection.
+- Passwords must be at least 12 characters and include an uppercase letter,
+  a number, and a special character.
+- Database records and vector searches are scoped to the authenticated user.
+- Ollama and embeddings run locally by default. Optional hosted LLMs and web
+  search send requests to their configured providers; SMTP handles email.
+- Database, uploads, original files, and vector data are stored under backend
+  directories by default. Protect local data and configure backups for your
+  deployment.
+- `.gitignore` excludes environment files, local databases, uploads, vector
+  data, and backups. Do not commit credentials or private user data.
 
 ## Troubleshooting
 
-- **Frontend cannot reach the API:** Start the backend on port `8000`; the Vite development server proxies `/api` to `127.0.0.1:8000`.
-- **Ollama is unavailable or the model is missing:** Start `ollama serve`, pull `llama3.2`, and check `GET /api/health/ollama`.
-- **Email codes do not arrive:** Confirm SMTP settings in `backend/.env` and check the backend logs. For Gmail, use an app password. Email delivery depends on valid SMTP configuration and has not been independently verified.
-- **Scanned documents have no extracted text:** Install Tesseract and confirm it is available to the backend process.
-- **Initial embedding setup is slow:** The local Sentence Transformers model may need to download the first time it is used.
+- **Frontend cannot reach the API:** Run the backend on port `8000` and the
+  Vite frontend; its development server proxies `/api` to `127.0.0.1:8000`.
+- **Ollama is unavailable or the model is missing:** Start `ollama serve`, pull
+  the configured model (default `llama3.2`), and check `/api/health/ollama`.
+- **Email codes do not arrive:** Verify the SMTP host, port, sender, credentials,
+  and TLS/SSL settings in `backend/.env`.
+- **OCR does not run:** Install Tesseract and verify `OCR_ENABLED` and
+  `TESSERACT_CMD` in the backend environment.
+- **First embedding use is slow:** The local Sentence Transformers model is
+  loaded on demand and may need to download if it is not cached.
 
-## Possible next steps
+## Known Limitations
 
-- Add an authorized, non-production end-to-end integration environment for protected workspace flows.
-- Expand knowledge graph extraction and evaluation for more document types and domain vocabularies.
-- Add operational guidance for production deployment, monitoring, and backup recovery.
+- Knowledge graph extraction is conservative. Unsupported or ambiguous
+  relationships are rejected; model quality and fallback vocabulary limit
+  recall.
+- Graph-enhanced retrieval is optional and bounded to one hop, not general
+  multi-hop graph reasoning.
+- Background document processing runs in-process. A restart during processing
+  marks interrupted documents failed; they must be uploaded again.
+- OCR requires Tesseract and depends on scan quality.
+- Email delivery depends on valid SMTP configuration and has not been
+  independently verified. Production deployment and protected end-to-end
+  workflows have not been independently validated here.
+
+## Future Improvements
+
+- Add an authorized, non-production end-to-end environment for protected
+  workspace flows.
+- Expand knowledge graph extraction and evaluation across document types and
+  domain vocabularies.
+- Add production deployment, monitoring, and backup-recovery guidance.
