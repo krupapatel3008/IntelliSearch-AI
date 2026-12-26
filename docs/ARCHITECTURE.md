@@ -58,7 +58,7 @@ API keys.
 | `pages/SemanticSearchPage.tsx` | Pure dense vector search over indexed chunks with similarity scores, page/chunk metadata, and links to the document viewer |
 | `pages/DocumentsPage.tsx` | Upload dropzone (PDF/TXT/DOCX/PNG/JPG), client-side file validation, upload/indexing progress bar, status polling, OCR badge, document list/delete |
 | `pages/DocumentDetailPage.tsx` | Document metadata, OCR badge, link to the knowledge graph filtered to the document, and extracted chunks (`/documents/{id}?chunk=N` highlights the cited chunk) |
-| `pages/KnowledgeGraphPage.tsx` | Interactive React Flow (`@xyflow/react`) entity graph with document filter (`?document=`), grid layout, click-to-inspect side panel showing relationships, source documents, supporting sentences, and chunk links; loading/error/empty states |
+| `pages/KnowledgeGraphPage.tsx` | Entity-first React Flow graph with labeled directional edges, deterministic radial layout, document/type/search filters, a 40-entity initial view with expansion, and a source-evidence inspector |
 | `pages/SettingsPage.tsx` | Theme, LLM provider/model, Ollama connection status + Test Connection, Web search status, RAG chunking and top-K (stored locally), backend status |
 | `components/OllamaStatus.tsx` | Calls `/api/health/ollama` and shows Connected/Disconnected, server/model status, and fix commands |
 | `components/WebSearchStatus.tsx` | Calls `/api/health/web-search` and shows Configured / Not configured (never exposes keys) |
@@ -79,18 +79,21 @@ API keys.
 | `api/routes/conversations.py` | Conversation CRUD + append user message |
 | `api/routes/chat.py` | SSE streaming for `/chat` and `/regenerate`, mode dispatch (chat / documents / web), static short-circuit answers |
 | `api/routes/documents.py` | Document list/get/upload/delete, `GET /{id}/chunks` for the document viewer; schedules background processing |
-| `api/routes/graph.py` | `GET /api/graph[?document_id=]` — user-scoped knowledge graph `{nodes, edges, documents, stats}` |
+| `api/routes/graph.py` | User-scoped graph data, status, and rebuild endpoints |
 | `services/conversation_service.py` | Conversation/message persistence, auto-titling, SQL `COUNT` summary query, regeneration bookkeeping |
 | `services/llm/` | `base.py` types/errors, `service.py` resolver (defaults to `LLM_PROVIDER=ollama`, no automatic cloud fallback), `openai_provider.py` (optional OpenAI + compatible), `ollama_provider.py` (NDJSON streaming chat, model list via `/api/tags`, connection health check), `prompts.py` |
 | `services/document_service.py` | Upload validation, staged file writing, SHA-256 duplicate check, chunk settings, deletion (including graph cleanup), startup recovery |
 | `services/document_processing.py` | PDF/TXT/DOCX/PNG/JPG extraction, automatic OCR for empty-text image PDF pages, text cleaning, boundary-aware chunking, embed + index, graph indexing, failure handling |
 | `services/ocr_service.py` | Tesseract CLI wrapper (`tesseract image stdout -l <lang> --psm 6`), PDF page rendering to temporary PNG via PyMuPDF (`OCR_DPI`), friendly missing-binary/timeout/execution errors |
-| `services/graph_service.py` | Deterministic rule-based entity + relationship extraction from indexed chunk text, evidence/mention persistence, idempotent re-indexing, document deletion cleanup/orphan pruning, graph query API |
+| `services/graph_extraction.py` | Validated structured entity/triple extraction through the configured local LLM, evidence checks, rejection diagnostics, and conservative regex fallback |
+| `services/graph_service.py` | Entity resolution, evidence/mention persistence, idempotent graph indexing, cleanup/orphan pruning, and graph query API |
+| `services/graph_rebuild_service.py` | User-scoped rebuild jobs using stored Chroma chunks; fails safely when indexed text is missing rather than re-embedding or rewriting vectors |
+| `services/graph_rag_service.py` | Optional bounded one-hop retrieval that verifies ownership, ready-document state, exact Chroma chunk identity, and evidence text |
 | `services/embedding_service.py` | Lazy local Sentence Transformers wrapper (normalized embeddings, batched) |
 | `services/vector_store.py` | Persistent ChromaDB collection with user/document filters and cosine similarity; chunk listing for the document viewer |
 | `services/rag_service.py` | Retrieve a candidate pool, hybrid dense+lexical rerank with absolute + relative thresholds, build numbered context under a character budget, build document citations, and semantic search (pure dense ranking) |
 | `services/web_search/` | `base.py` interface, `tavily_provider.py`, `service.py` resolver + context/citation builders |
-| `database/` | SQLAlchemy engine/session, `Base`, `init_db` (create tables, SQLite column migration, seed default user) |
+| `database/` | SQLAlchemy engine/session, `Base`, `init_db` (create tables and migrate legacy SQLite columns) |
 | `models/` | ORM models: `User`, `Conversation`, `Message`, `Document`, `GraphEntity`, `GraphRelationship`, `GraphEvidence`, `GraphEntityMention` |
 | `schemas/` | Pydantic request/response models and validation |
 
@@ -138,6 +141,7 @@ sequenceDiagram
     participant DB as SQLite
     participant BG as Background task
     participant VS as ChromaDB
+    participant Originals as Original-file storage
 
     User->>UI: Choose or drop PDF/TXT/DOCX/PNG/JPG
     UI->>UI: Client-side type + 20 MB check
@@ -153,8 +157,9 @@ sequenceDiagram
     BG->>BG: Clean text, chunk with overlap (max 5000 chunks, page numbers preserved)
     BG->>BG: Embed chunks locally (all-MiniLM-L6-v2)
     BG->>VS: Delete old vectors for doc, add chunks + metadata
+    BG->>Originals: Preserve uploaded original for document access
     BG->>DB: Update document (status=ready, page_count, chunk_count, ocr_used, ocr_page_count)
-    BG->>DB: Extract entities/relationships from chunk text → graph tables (idempotent replace for this doc)
+    BG->>DB: Extract validated entities/relationships from chunks → graph tables
     BG->>Stage: Delete staged file
     UI->>API: Next poll → Ready (with OCR badge if OCR was used)
 ```
@@ -165,7 +170,8 @@ user-safe `error_message`, and deletes the staged file. OCR is only attempted
 on PDF pages that have no extractable text and contain images; normal text
 PDFs never invoke Tesseract. If the server restarts mid-processing, the
 lifespan hook marks leftover `processing` documents as `failed` with a
-re-upload message.
+re-upload message. Staging files are temporary; the original upload is retained
+under `backend/originals/` until the document is deleted.
 
 ### 3.3 Documents mode (RAG chat)
 
@@ -268,15 +274,13 @@ to `/documents/{document_id}?chunk={chunk_index}`.
 
 ### 3.7 Knowledge graph
 
-- After a document is marked `ready`, `graph_service` deterministically extracts
-  entities and verb-anchored relationships from the actual indexed chunk text
-  (no LLM, no random or fabricated edges). Entities include capitalized spans,
-  acronyms, known technical terms, months/weekdays, and mid-sentence
-  capitalized terms, classified as `date`, `technology`, `acronym`,
-  `organization`, or `concept`. Relationship labels come from fixed verb
-  patterns (e.g. `uses`, `powers`, `maintains`, `built with`) connecting two
-  entities in the same sentence; the exact sentence (≤600 chars), document,
-  page, and chunk index are stored as evidence.
+- After a document is marked `ready`, graph extraction builds entities and
+  explicit directional subject-predicate-object relationships from indexed
+  chunks. The configured local LLM provider (Ollama by default) returns a
+  validated structured schema; validators require source-backed endpoints and
+  predicates and reject self-loops. Provider failures use conservative regex
+  extraction; co-occurrence does not create relationships. Evidence stores the
+  supporting text, document, page/slide, chunk ID, and confidence when available.
 - Persistence uses `graph_entities`, `graph_relationships`, `graph_evidence`,
   and `graph_entity_mentions` with per-user unique constraints (normalized
   entity name; source+target+relation; relationship+document+chunk+sentence;
@@ -287,6 +291,17 @@ to `/documents/{document_id}?chunk={chunk_index}`.
   entities produce an empty graph and a friendly empty state, not placeholder
   data. Deleting a document removes its evidence and mentions and prunes
   orphaned entities/relationships.
+- The graph page draws direct labeled entity-to-entity edges. Documents are
+  hidden by default, and the initial projection is capped at 40 entities ranked
+  by connectivity; additional entities can be shown on demand. Evidence stays
+  available in the entity inspector.
+- Graph rebuilds consume existing indexed chunks only. If those chunks are
+  missing, the rebuild fails without re-extracting the original or changing
+  Chroma vectors.
+- Documents-mode chat may optionally enable `GRAPH_RAG_ENABLED` (default
+  `false`). Retrieval is one-hop and bounded, verifies evidence against exact
+  user-owned Chroma chunks for ready documents, and falls back to vector-only
+  retrieval if graph retrieval fails.
 
 ## 4. REST API reference
 
@@ -311,9 +326,12 @@ All endpoints are under `/api` (interactive Swagger UI at
 | POST | `/api/documents` | Upload a document (`201`, status `processing`) |
 | GET | `/api/documents/{id}` | Fetch one document (status, counts, error) |
 | GET | `/api/documents/{id}/chunks` | Extracted chunks (page, chunk index, content) for the document viewer |
-| DELETE | `/api/documents/{id}` | Delete document row, staged file, vectors, and associated graph data (`204`) |
+| GET | `/api/documents/{id}/file` | Download the stored original document |
+| DELETE | `/api/documents/{id}` | Delete document, original/staged files, vectors, and associated graph data (`204`); vector cleanup failure leaves the document intact (`503`) |
 | POST | `/api/search/semantic` | Pure dense vector search (`query`, `top_k`, optional `document_ids`) |
 | GET | `/api/graph` | Knowledge graph for the user (`document_id` optional filter): nodes, edges with evidence, documents, stats |
+| GET | `/api/graph/status` | User-scoped document and rebuild status |
+| POST | `/api/graph/rebuild` | Start a user-scoped graph rebuild |
 
 ### Chat request body
 
@@ -395,19 +413,19 @@ Each event is `event: <name>\ndata: <json>\n\n`:
 - **Safe rendering.** Markdown is rendered with `react-markdown` without raw
   HTML (`rehype-raw` is not used); external source links open with
   `rel="noopener noreferrer"`.
-- **Upload safety.** Extension allow-list (`.pdf`, `.txt`, `.docx`, `.png`,
-  `.jpg`, `.jpeg`), streamed
+- **Upload safety.** Extension allow-list, streamed
   size guard, empty-file rejection, SHA-256 duplicate detection, sanitized
   filenames (no path traversal), bounded chunk count, bounded chunk size/overlap,
   staged uploads deleted after processing or failure, and user-safe failure
   messages.
 - **Data isolation.** All SQL queries and Chroma queries are scoped by
   `user_id`; retrieval is further limited to the user's `ready` documents.
-  Authentication is not implemented yet (single seeded local user).
+  Session-based authentication resolves the active user.
 - **Reliable state.** On startup, documents interrupted in `processing` are
   marked `failed`. Deleting a conversation cascades messages; deleting a
-  document also removes its vectors and graph evidence/mentions (pruning
-  orphan entities/relationships).
+  document removes its vectors and graph evidence/mentions (pruning orphan
+  entities/relationships). If vector deletion fails, the API preserves the
+  document and returns an error instead of deleting only the SQL record.
 
 ## 6. Performance notes
 
@@ -426,23 +444,22 @@ Each event is `event: <name>\ndata: <json>\n\n`:
 
 ## 7. Known limitations and future scope
 
-- Single local user; no auth or per-user API keys yet.
-- Document processing uses FastAPI `BackgroundTasks` inside the API process;
-  a production deployment would move this to a separate worker queue.
+- Authentication and per-user ownership are implemented. Document processing
+  and rebuilds use FastAPI background work in one backend process; a production
+  deployment would move long-running work to a durable worker queue.
 - OCR requires the Tesseract CLI plus language data (`eng` by default) to be
   installed; OCR accuracy depends on scan quality and can misread words (for
   example `AI` → `Al` in one live fixture). OCR runs only on empty-text image
   PDF pages and PNG/JPG uploads; normal text PDFs are unaffected.
-- Knowledge graph extraction is deterministic rule/pattern-based over English
-  sentence structure (capitalized entities + anchored verb patterns). It does
-  not use an LLM or infer implicit relationships, so some valid relationships
-  or lowercase entities will be missed, and graph quality depends on the
-  document's prose style. Empty extraction is handled honestly (empty state).
+- Knowledge graph extraction is conservative and evidence-bound, but still
+  depends on local-model output quality and the regex fallback's limited
+  vocabulary. Unsupported or ambiguous relationships are rejected; empty
+  extraction remains an honest empty state.
 - The backend saves the numbered set of excerpts/results that was given to the
   model as citations; it does not independently verify that every inline `[n]`
   marker appears in prose.
-- SQLite is ideal for a local single-user app; a multi-user deployment would
-  move to PostgreSQL and a hosted vector store.
+- SQLite and in-process background work suit local use; larger deployments
+  need storage and worker infrastructure sized for their concurrency and data.
 - Hybrid reranking is dense + lexical token overlap (not BM25 or a
   cross-encoder); the local 3B model can occasionally hedge on answers despite
   correct retrieval.

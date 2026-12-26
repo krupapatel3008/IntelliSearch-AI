@@ -6,6 +6,28 @@ Your AI-powered workspace for documents, intelligent search, conversations, and 
 
 IntelliSearch AI brings a personal document library and AI research tools together. Ask questions across your files, find related ideas with semantic search, and trace answers back to their source material instead of relying on unsupported responses.
 
+## Application Screenshots
+
+### Authentication
+| Login | Signup |
+|---|---|
+| ![Login](docs/screenshots/login.png) | ![Signup](docs/screenshots/signup.png) |
+
+### Main Workspace
+| Dashboard | Chat | Semantic Search |
+|---|---|---|
+| ![Dashboard](docs/screenshots/dashboard.png) | ![Chat](docs/screenshots/chat.png) | ![Semantic Search](docs/screenshots/semantic-search.png) |
+
+### Documents and Knowledge
+| Documents | Knowledge Graph |
+|---|---|
+| ![Documents](docs/screenshots/documents.png) | ![Knowledge Graph](docs/screenshots/knowledge-graph.png) |
+
+### Account
+| Profile | Settings |
+|---|---|
+| ![Profile](docs/screenshots/profile.png) | ![Settings](docs/screenshots/settings.png) |
+
 ## Features
 
 - **Secure multi-user authentication:** Email-verified registration, password sign-in, passwordless email-code login, and password reset.
@@ -13,7 +35,7 @@ IntelliSearch AI brings a personal document library and AI research tools togeth
 - **Document management:** Upload, process, browse, and open supported documents.
 - **RAG chat with citations:** Ask questions grounded in relevant document passages and inspect source references.
 - **Semantic search:** Discover conceptually related passages across indexed documents.
-- **Interactive knowledge graph:** Explore connected entities, documents, relationships, and supporting evidence.
+- **Interactive knowledge graph:** Explore a bounded entity-first graph with directional relationship edges and source evidence; source-document nodes are optional.
 - **Conversation history:** Return to and manage previous conversations.
 - **Optional web search:** Use Tavily to supplement document-based answers with web sources.
 - **Responsive interface:** Light and dark themes across desktop and mobile layouts.
@@ -49,7 +71,7 @@ For more detail, see [Architecture](docs/ARCHITECTURE.md), [RAG pipeline](docs/R
 
 ### Prerequisites
 
-- Python 3.11 or newer
+- Python 3.11 or newer (recommended; the dependency manifest does not declare a project-wide minimum)
 - Node.js `^20.19.0` or `>=22.12.0` and npm
 - [Ollama](https://ollama.com/) and the `llama3.2` model for local AI chat
 - Tesseract OCR only if you need OCR for scanned PDFs or image uploads
@@ -115,6 +137,7 @@ Copy `backend/.env.example` to `backend/.env`; configure only the integrations y
 | Session signing | Development creates a temporary signing key. Production requires a persistent `JWT_SECRET_KEY` of at least 32 characters and valid public `CORS_ORIGINS`. |
 | Frontend API origin | `VITE_API_BASE_URL` is only needed when the frontend is served from a different origin; it is not needed for the default Vite proxy. |
 | OCR | Install Tesseract and configure its executable only if OCR is required. |
+| Optional graph-enhanced Documents-mode retrieval | Set `GRAPH_RAG_ENABLED=true` to enable bounded, evidence-verified graph chunks; it is disabled by default and falls back to vector-only retrieval on graph errors. |
 
 SMTP is optional for starting the application, but email-based verification and recovery require working SMTP configuration. Keep all credentials in the backend environment file; no secret values belong in this README.
 
@@ -124,6 +147,7 @@ Run the backend tests with the backend virtual environment active:
 
 ```bash
 cd backend
+source .venv/bin/activate
 python -m pytest -q
 ```
 
@@ -136,9 +160,11 @@ npm run typecheck
 npm run build
 ```
 
-Latest local validation: **213 backend tests passed (5 dependency deprecation warnings); 139 frontend tests passed; TypeScript check passed; production build passed.** The build reports a chunk-size advisory and a React Compiler directive warning. Automated backend tests use isolated test storage and fake email/vector services; they do not send real email.
-
-Read-only live checks during this integration review confirmed that the FastAPI health endpoint responded, Ollama reported `llama3.2` available and able to generate, Tavily was configured, and the Vite API proxy reached the backend. No authenticated session was available, so protected workspace flows were not live-tested. Email delivery was not tested and no email was sent.
+Latest available verification: **70 focused backend tests passed; the full
+backend suite passed 288 tests.** The focused Knowledge Graph page suite passed
+20 tests; frontend TypeScript checks and the production build passed. Tests
+used isolated fixtures; no real user documents, graph rebuilds, reindexing, or
+Chroma data were used or modified.
 
 ## Security and privacy
 
@@ -165,7 +191,7 @@ docs/                  Architecture and implementation notes
 
 - **Frontend cannot reach the API:** Start the backend on port `8000`; the Vite development server proxies `/api` to `127.0.0.1:8000`.
 - **Ollama is unavailable or the model is missing:** Start `ollama serve`, pull `llama3.2`, and check `GET /api/health/ollama`.
-- **Email codes do not arrive:** Confirm SMTP settings in `backend/.env` and check the backend logs. For Gmail, use an app password. Email delivery has not been verified as part of this README update.
+- **Email codes do not arrive:** Confirm SMTP settings in `backend/.env` and check the backend logs. For Gmail, use an app password. Email delivery depends on valid SMTP configuration and has not been independently verified.
 - **Scanned documents have no extracted text:** Install Tesseract and confirm it is available to the backend process.
 - **Initial embedding setup is slow:** The local Sentence Transformers model may need to download the first time it is used.
 

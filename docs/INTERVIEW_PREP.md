@@ -1,12 +1,8 @@
 # IntelliSearch AI — Interview Preparation
 
-Everything here describes the implementation that actually exists in this
-repository and was tested on 2026-12-15 (172 backend tests, 79 frontend tests
-across 15 files, typecheck clean, production build passing, original isolated
-headless-browser 11-step run passing, plus live OCR scanned-PDF/PNG and
-knowledge-graph persistence/cleanup verification; see the README for exactly
-what was verified and what was not). Where something is partial or unverified,
-it is labeled.
+This guide summarizes the implementation in the current repository. Automated
+test counts and validation results are maintained in the root README; no live
+user database, documents, or Chroma vectors are used for that validation.
 
 ---
 
@@ -27,10 +23,11 @@ it is labeled.
 > citations that include the document name, page, chunk index, and snippet. If
 > no excerpt passes retrieval, the backend skips the LLM entirely and returns an
 > honest "couldn't find enough information" message instead of inventing an
-> answer or citation. It also extracts entities and verb-anchored relationships
-> from the real chunk text into persistent SQLite graph tables and renders them
-> as an interactive React Flow knowledge graph where each edge links back to
-> its supporting sentence and document chunk. During browser testing I found a
+> answer or citation. It also uses local-model structured extraction with
+> conservative regex fallback to build source-supported directional graph
+> relationships in SQLite. The React Flow graph uses direct labeled edges,
+> initially shows at most 40 connected entities, and keeps supporting evidence
+> in the entity inspector. During browser testing I found a
 > real retrieval bug where an answer-bearing chunk scored just below the dense
 > threshold; I fixed it with hybrid reranking and added a regression test.
 
@@ -50,11 +47,11 @@ it is labeled.
   ChromaDB (`chroma_data/`, collection `intellisearch_chunks`, cosine space),
   modular LLM providers (default Ollama; optional OpenAI/OpenAI-compatible),
   optional Tavily search, PyMuPDF/python-docx extraction, a Tesseract OCR
-  wrapper, and deterministic knowledge-graph extraction stored in four
+  wrapper, and evidence-backed knowledge-graph extraction stored in four
   `graph_*` tables.
 - **Data isolation:** every conversation/message/document query is scoped to a
-  `user_id` (a seeded local user; there is no login yet), and Chroma queries
-  filter by `user_id` and by ready `document_id`s from SQLite.
+  `user_id` authenticated from the session, and Chroma queries filter by
+  `user_id` and by ready `document_id`s from SQLite.
 
 ### 2.2 Ingestion flow (upload → index)
 
@@ -74,8 +71,8 @@ it is labeled.
    with normalized 384-d vectors, and writes them to Chroma with metadata
    (`user_id`, `document_id`, `filename`, `page` or `-1`, `chunk_index`).
 5. On success: status `ready`, `page_count`, `chunk_count`, `ocr_used`,
-   `ocr_page_count`, staged file deleted; then deterministic graph extraction
-   runs over the chunk text and replaces that document's graph rows. On
+   `ocr_page_count`, staged file deleted and original retained; then validated
+   graph extraction runs over the chunk text and replaces that document's graph rows. On
    failure: partial vectors and graph rows removed, status `failed` with a safe
    error message, staged file deleted. Documents left `processing` by a crash
    are marked `failed` at startup.
@@ -253,55 +250,33 @@ a grouped SQL `COUNT` instead of loading all messages; deleting a conversation
 cascades to messages. Rename is `PATCH /api/conversations/{id}`.
 
 **Q13. What happens when a document is deleted?**
-`DELETE /api/documents/{id}` verifies ownership, removes the document's graph
-evidence and mentions and prunes orphaned relationships/entities in the same
-SQL transaction as the row delete, deletes any staged file, and calls
-`collection.delete(where={"document_id": ...})` in Chroma. I verified live that
-afterwards `/api/documents/{id}/chunks` returns 404, the Chroma count drops,
-semantic search no longer returns those chunks, the knowledge graph no longer
-contains its entities/edges, and RAG either refuses or answers only from
-remaining documents. Because retrieval also filters by ready document IDs from
-SQLite, deleted documents are excluded even if a vector cleanup ever partially
-failed.
+`DELETE /api/documents/{id}` verifies ownership and deletes vectors before
+removing graph evidence, the document row, and stored files. If vector deletion
+fails, the API returns `503` and retains the document, graph contribution, and
+original file rather than reporting a successful deletion with orphaned
+vectors. SQLite and ChromaDB cannot participate in one atomic transaction, so
+a later SQL failure after successful vector deletion can still require
+recovery; retrieval continues to require ready, user-owned document IDs.
 
 **Q14. How did you test the project?**
-172 backend pytest tests (API/SSE streaming, providers and error mapping,
-Ollama health/model checks, extraction/chunking, upload validation, RAG
-grounding/citations/refusals, hybrid rerank regression, real ChromaDB
-filtering/persistence, semantic search, web search parsing/error paths,
-prompt-injection guards, integration workflows, 11 OCR tests for scanned
-PDF/PNG/JPG text extraction, OCR error mapping and OCR→RAG retrieval, and 12
-knowledge graph tests for extraction accuracy, deduplication, persistence,
-filtering, empty documents and deletion cleanup) using mocked HTTP transports
-and fake embedders/vector stores in unit tests so no keys/network are needed.
-79 frontend Vitest tests across 15 files, TypeScript typecheck clean, and a
-successful Vite production build (with only a chunk-size advisory). Live
-verification used real Ollama + embeddings + ChromaDB + SQLite + Tesseract,
-including an isolated headless-Chromium 11-step browser run (dashboard,
-settings, upload progress, RAG Q&A with page citations, follow-up, source
-viewer highlight, reload persistence, semantic search, delete) with zero
-console/network errors, plus live OCR uploads of a scanned PDF and PNG, OCR
-text answered through Ollama RAG with page citations, plain-PDF fast path
-(OCR skipped), knowledge graph persistence across a true backend restart,
-deletion cleanup, and DOM-verified React Flow node/evidence/filter behavior.
-What I could not verify live: real Tavily requests (no `TAVILY_API_KEY`), and a
-fresh screenshot of the final compact graph layout because the in-app browser
-surface became hidden mid-run (automated React Flow tests and DOM checks
-passed instead).
+The current automated run passes **275 backend tests** and **160 frontend
+tests across 25 files**. It also passes the TypeScript check and production
+build. Backend tests use isolated SQLite fixtures and fake provider/vector
+services; frontend tests use mocked API responses. This validation did not
+access live user data or modify project documents, graphs, or Chroma vectors.
 
 **Q15. What are the limitations of your project, and how would you scale it?**
-It's a single-user local app without authentication; SQLite and in-process
-background indexing don't scale to many concurrent users; a production version
-would add auth, PostgreSQL, a task queue (Celery/RQ) for indexing, and a hosted
-vector store. Retrieval uses a small dense model plus lexical token overlap, not
-a cross-encoder reranker or BM25; OCR depends on the external Tesseract
-binary/language data and scan quality (misreads flow through honestly, e.g. a
-live fixture read `AI` as `Al`); knowledge-graph extraction is deterministic
-rule/pattern-based over English prose, not an LLM or cross-encoder, so it can
-miss implicit or lowercase relationships and returns an honest empty graph
-when there is not enough signal; original uploads are deleted after indexing;
-inline citation markers aren't independently verified; and the local 3B model
-can occasionally hedge or over-refuse. Web search requires a Tavily key and
-live retrieval wasn't verified without one. The frontend is a single JS bundle
+The app has session-based authentication and per-user data isolation, but
+SQLite and in-process background indexing do not scale indefinitely; larger
+deployments need durable workers and storage sized for their workload.
+Retrieval uses a small dense model plus lexical token overlap, not a
+cross-encoder reranker or BM25; OCR depends on Tesseract and scan quality.
+Knowledge-graph extraction uses local-model structured output with conservative
+validation and regex fallback; uncertain links are rejected, so some valid
+relationships can still be missed. Graph-enhanced RAG is optional and disabled
+by default. Original uploads are retained until the document is deleted;
+inline citation markers are not independently verified; and the local 3B model
+can occasionally hedge or over-refuse. Web search requires a Tavily key. The
+frontend is a single JS bundle
 (~952 kB minified, ~298 kB gzip) that could be code-split by route (React Flow
 is the main addition).

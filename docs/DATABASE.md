@@ -7,8 +7,9 @@ IntelliSearch AI uses two local stores:
    knowledge graph.
 2. **ChromaDB** (`backend/chroma_data/`) for document chunk embeddings.
 
-Uploaded files are staged temporarily under `backend/uploads/{user_id}/` and
-deleted after processing (or on failure/delete). API keys live in
+Uploads are staged temporarily under `backend/uploads/{user_id}/`; the staged
+copy is deleted after processing, while the original is retained under
+`backend/originals/` until the document is deleted. API keys live in
 `backend/.env`, never in the database.
 
 ## 1. Entity-relationship diagram
@@ -17,6 +18,7 @@ deleted after processing (or on failure/delete). API keys live in
 erDiagram
     USERS ||--o{ CONVERSATIONS : owns
     USERS ||--o{ DOCUMENTS : owns
+    USERS ||--o{ AUTH_SESSIONS : owns
     USERS ||--o{ GRAPH_ENTITIES : owns
     USERS ||--o{ GRAPH_RELATIONSHIPS : owns
     CONVERSATIONS ||--o{ MESSAGES : contains
@@ -30,7 +32,17 @@ erDiagram
     USERS {
         integer id PK
         varchar username UK "unique, indexed"
+        varchar email UK "nullable, unique, indexed"
+        varchar password_hash "nullable"
+        boolean email_verified
         datetime created_at
+    }
+
+    AUTH_SESSIONS {
+        varchar id PK
+        integer user_id FK "users.id, indexed, ON DELETE CASCADE"
+        datetime expires_at
+        datetime revoked_at
     }
 
     CONVERSATIONS {
@@ -54,7 +66,7 @@ erDiagram
         varchar id PK "UUID string(36)"
         integer user_id FK "users.id, indexed, ON DELETE CASCADE"
         varchar filename "sanitized original name"
-        varchar file_type "pdf, txt, docx, png, jpg, or jpeg"
+        varchar file_type "supported file extension"
         integer size_bytes
         varchar status "processing, ready, or failed"
         integer page_count "nullable (PDF or single-page image)"
@@ -71,7 +83,10 @@ erDiagram
         integer user_id FK "users.id, indexed, ON DELETE CASCADE"
         varchar name "display form"
         varchar normalized_name "unique per user"
-        varchar entity_type "date, technology, acronym, organization, concept"
+        varchar entity_type "person, organization, location, technology, concept, date, event, document, or metric"
+        text aliases_json "nullable JSON aliases"
+        float confidence "nullable extraction confidence"
+        varchar extraction_method "nullable"
         datetime created_at
     }
 
@@ -80,7 +95,9 @@ erDiagram
         integer user_id FK "users.id, indexed, ON DELETE CASCADE"
         varchar source_entity_id FK "graph_entities.id, indexed, ON DELETE CASCADE"
         varchar target_entity_id FK "graph_entities.id, indexed, ON DELETE CASCADE"
-        varchar relation "verb-anchored label"
+        varchar relation "normalized directional predicate"
+        float confidence "nullable extraction confidence"
+        varchar extraction_method "nullable"
         datetime created_at
     }
 
@@ -91,6 +108,9 @@ erDiagram
         integer chunk_index
         integer page "nullable"
         text sentence "supporting sentence, max 600 chars"
+        varchar chunk_id "nullable exact vector ID"
+        float confidence "nullable extraction confidence"
+        varchar extraction_method "nullable"
     }
 
     GRAPH_ENTITY_MENTIONS {
@@ -112,7 +132,10 @@ ChromaDB chunks are linked to `documents.id` through metadata
 | Column | Type | Constraints | Notes |
 | --- | --- | --- | --- |
 | `id` | INTEGER | PRIMARY KEY | Auto-increment |
-| `username` | VARCHAR(64) | NOT NULL, UNIQUE | Default user `local` is seeded at startup (`DEFAULT_USERNAME`) |
+| `username` | VARCHAR(64) | NOT NULL, UNIQUE | Account name |
+| `email` | VARCHAR(254) | NULL, UNIQUE | Verified email address when configured |
+| `password_hash` | VARCHAR(255) | NULL | Argon2 password hash; null for passwordless accounts |
+| `email_verified` | BOOLEAN | NOT NULL DEFAULT false | Email verification state |
 | `created_at` | DATETIME | NOT NULL | UTC timestamp |
 
 Index: unique index `ix_users_username` on `username`.
@@ -149,7 +172,7 @@ Index: `ix_messages_conversation_id` on `conversation_id`.
 | `id` | VARCHAR(36) | PRIMARY KEY | UUID; also used in chunk IDs and staged filename |
 | `user_id` | INTEGER | NOT NULL, FK → `users.id` ON DELETE CASCADE | Owner scope |
 | `filename` | VARCHAR(255) | NOT NULL | Sanitized: path stripped, printable chars, no leading dot |
-| `file_type` | VARCHAR(16) | NOT NULL | Normalized extension without dot: `pdf`, `txt`, `docx`, `png`, `jpg`, `jpeg` |
+| `file_type` | VARCHAR(16) | NOT NULL | Normalized supported extension (including PDF, text, Office, image, and web formats) |
 | `size_bytes` | INTEGER | NOT NULL | Measured while streaming upload to disk |
 | `status` | VARCHAR(20) | NOT NULL | `processing` on upload → `ready` or `failed` (ORM default `"uploaded"` is never persisted by the upload route) |
 | `page_count` | INTEGER | NULL | Set for PDFs; `1` for PNG/JPG images; `null` for TXT/DOCX |
@@ -158,6 +181,10 @@ Index: `ix_messages_conversation_id` on `conversation_id`.
 | `error_message` | TEXT | NULL | User-safe failure reason (corrupt PDF, OCR failure, no text, interrupted, …) |
 | `ocr_used` | BOOLEAN | NOT NULL DEFAULT false | True when OCR ran on at least one page (empty-text image PDF page or image document) |
 | `ocr_page_count` | INTEGER | NOT NULL DEFAULT 0 | Number of pages processed with OCR |
+| `original_path` | VARCHAR(512) | NULL | Safe relative path to the retained original under `backend/originals/` |
+| `graph_status` | VARCHAR(20) | NOT NULL DEFAULT pending | Graph indexing state |
+| `graph_error` | TEXT | NULL | User-safe graph error |
+| `graph_processed_at` | DATETIME | NULL | Last successful graph extraction |
 | `created_at` | DATETIME | NOT NULL | Documents listed newest first |
 
 Indexes: `ix_documents_user_id` on `user_id`,
@@ -178,7 +205,10 @@ and prunes relationships/entities that no longer have support or mentions.
 | `user_id` | INTEGER | NOT NULL, FK → `users.id` ON DELETE CASCADE | Indexed owner scope |
 | `name` | VARCHAR(200) | NOT NULL | Display form as extracted |
 | `normalized_name` | VARCHAR(200) | NOT NULL | Whitespace-collapsed, casefolded name |
-| `entity_type` | VARCHAR(32) | NOT NULL | `date`, `technology`, `acronym`, `organization`, or `concept` |
+| `entity_type` | VARCHAR(32) | NOT NULL | Typed category such as `person`, `organization`, `technology`, `concept`, or `event` |
+| `aliases_json` | TEXT | NULL | Extracted aliases used for resolution/search |
+| `confidence` | FLOAT | NULL | Extraction confidence when available |
+| `extraction_method` | VARCHAR(32) | NULL | Extraction provider/fallback |
 | `created_at` | DATETIME | NOT NULL | UTC timestamp |
 
 Constraint: `uq_graph_entities_user_normalized_name` unique
@@ -192,7 +222,9 @@ Constraint: `uq_graph_entities_user_normalized_name` unique
 | `user_id` | INTEGER | NOT NULL, FK → `users.id` ON DELETE CASCADE | Indexed |
 | `source_entity_id` | VARCHAR(36) | NOT NULL, FK → `graph_entities.id` ON DELETE CASCADE | Indexed |
 | `target_entity_id` | VARCHAR(36) | NOT NULL, FK → `graph_entities.id` ON DELETE CASCADE | Indexed |
-| `relation` | VARCHAR(120) | NOT NULL | Lowercase verb-anchored pattern label (e.g. `uses`, `powers`, `maintains`) |
+| `relation` | VARCHAR(120) | NOT NULL | Normalized directional predicate (e.g. `uses`, `depends_on`, `stored_in`) |
+| `confidence` | FLOAT | NULL | Extraction confidence when available |
+| `extraction_method` | VARCHAR(32) | NULL | Extraction provider/fallback |
 | `created_at` | DATETIME | NOT NULL | UTC timestamp |
 
 Constraint: `uq_graph_relationships_unique_edge` unique
@@ -210,6 +242,9 @@ duplicate edges.
 | `chunk_index` | INTEGER | NOT NULL | 0-based chunk containing the sentence |
 | `page` | INTEGER | NULL | 1-based page when available (PDF/image); `null` for TXT/DOCX |
 | `sentence` | TEXT | NOT NULL | Exact supporting sentence, capped at 600 chars |
+| `chunk_id` | VARCHAR(128) | NULL | Exact Chroma chunk identifier when recorded |
+| `confidence` | FLOAT | NULL | Extraction confidence when available |
+| `extraction_method` | VARCHAR(32) | NULL | Extraction provider/fallback |
 
 Constraint: `uq_graph_evidence_unique_support` unique
 (`relationship_id`, `document_id`, `chunk_index`, `sentence`) — prevents
@@ -292,18 +327,18 @@ Each element of `messages.citations` matches the `Citation` Pydantic schema:
   pool (`min(max(top_k × 6, 50), 100)`) and reranks with the hybrid score;
   semantic search returns pure dense cosine ranking for `top_k` (1–50). Only `ready` document IDs from SQLite are allowed,
   so deleted or failed documents never contribute context.
-- **Deletes**: deleting a document calls `collection.delete(where={"document_id": ...})`
-  and removes the SQLite row and any staged file.
+- **Deletes**: document deletion requires successful vector cleanup before
+  removing graph/SQLite records; staged and retained original files are removed
+  afterward.
 
 ## 4. Startup, lifecycle, and consistency
 
 ```mermaid
 flowchart TD
     A["Backend startup (lifespan)"] --> B["init_db(): Base.metadata.create_all"]
-    B --> C["_migrate_sqlite_schema(): add content_hash / error_message / ocr_used / ocr_page_count + index on older DBs"]
-    C --> D["Seed default user 'local' if missing"]
-    D --> E["recover_interrupted_documents(): mark stuck 'processing' docs as failed"]
-    E --> F["App ready"]
+    B --> C["_migrate_sqlite_schema(): add legacy auth, document, and graph columns"]
+    C --> D["recover_interrupted_documents(): mark stuck 'processing' docs as failed"]
+    D --> E["App ready"]
 ```
 
 - **Upload commit order**: the file is streamed and hashed → duplicate check →
@@ -312,31 +347,34 @@ flowchart TD
   that document ID, adds new vectors, marks `ready` with OCR flags, then
   replaces that document's knowledge graph rows (or deletes vectors + graph
   rows and marks `failed`).
-- **Delete order**: graph evidence/mentions are removed and orphans pruned in
-  the same SQL transaction as the document row; vectors are deleted
-  best-effort (errors logged), staged file removed, then the document row is
-  deleted and committed.
+- **Delete order**: Chroma vectors are deleted first. If vector cleanup fails,
+  the API returns `503` and preserves the SQLite row, graph contribution, and
+  original file. After successful vector cleanup, graph data and the document
+  row are committed, then staged/original files are removed. The stores are not
+  transactionally atomic, so a SQL failure after vector deletion may require
+  recovery from the retained original.
 - **Conversation delete**: ORM cascade + SQLite `ON DELETE CASCADE` remove all
   messages; `PRAGMA foreign_keys=ON` is enabled on every SQLite connection.
 - **Summary counts**: `GET /api/conversations` computes `message_count` with a
   single `OUTER JOIN` + `GROUP BY` `COUNT(Message.id)` query.
-- **Schema migration**: `init_db` contains a small SQLite-only migration that
-  adds `documents.content_hash`, `documents.error_message`,
-  `documents.ocr_used` (default 0), `documents.ocr_page_count` (default 0),
-  and `ix_documents_content_hash` for older databases. New tables (including
-  all four `graph_*` tables) are created by SQLAlchemy metadata.
+- **Schema migration**: `init_db` creates tables from SQLAlchemy metadata and
+  includes SQLite additions for legacy authentication/document columns and
+  graph extraction metadata (`aliases_json`, confidence, extraction method,
+  and evidence chunk ID). These are startup migrations; back up the database
+  before running a newer application against an existing database.
 
 ## 5. Backup, reset, and manual inspection
 
-- **Backup**: stop the backend, then copy `backend/data/intellisearch.db` and
-  `backend/chroma_data/` (plus any documents you still have; uploads are
-  staged only during processing).
-- **Reset all data**: stop the backend, delete `backend/data/intellisearch.db`,
-  `backend/chroma_data/`, and everything inside `backend/uploads/`. On next
-  start the database, default user, and empty collection are recreated.
-- **Rebuild vectors only**: delete `backend/chroma_data/`; documents remain in
-  SQLite as `ready`, so delete and re-upload them to rebuild the index (the
-  index is derived data).
+- **Backup**: stop the backend, then copy `backend/data/intellisearch.db`,
+  `backend/chroma_data/`, and `backend/originals/` together. These contain
+  related user data and should be restored as a consistent set.
+- **Reset all data**: destructive and irreversible without a backup. Do not
+  delete storage paths in a project that contains data you need. A full reset
+  removes SQLite records, vectors, staged files, and retained originals.
+- **Rebuild vectors**: do not delete `backend/chroma_data/` as a routine repair.
+  Graph rebuilds no longer re-embed or rewrite vectors when stored chunks are
+  missing. Restore a matching backup or use a deliberate re-index workflow
+  after preserving the original files.
 - **Inspect SQLite**:
 
   ```bash
@@ -351,7 +389,6 @@ flowchart TD
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | `sqlite:///backend/data/intellisearch.db` | SQLAlchemy database URL |
-| `DEFAULT_USERNAME` | `local` | Seeded local user |
 | `UPLOADS_DIR` | `backend/uploads` | Temporary upload staging |
 | `CHROMA_DIR` | `backend/chroma_data` | Persistent ChromaDB directory |
 | `MAX_UPLOAD_SIZE_MB` | `20` | Upload size limit |
@@ -369,4 +406,5 @@ flowchart TD
 | `OCR_TIMEOUT_SECONDS` | `60` | Per-page/image Tesseract timeout |
 | `TESSERACT_CMD` | `tesseract` | Tesseract executable name/path (falls back to common install paths) |
 | `GRAPH_ENABLED` | `true` | Extract/store knowledge graph rows during document processing |
+| `GRAPH_RAG_ENABLED` | `false` | Enable bounded graph-enhanced retrieval in Documents-mode chat |
 | `GRAPH_MAX_EVIDENCE_PER_RELATIONSHIP` | `20` | Evidence entries returned per edge by `GET /api/graph` |

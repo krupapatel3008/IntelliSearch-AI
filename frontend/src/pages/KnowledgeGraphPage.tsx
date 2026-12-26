@@ -25,7 +25,6 @@ import {
   Loader2,
   Maximize2,
   Network,
-  Quote,
   RefreshCw,
   RotateCcw,
   Search,
@@ -60,10 +59,8 @@ import type {
   GraphStatusResponse,
   GraphViewNode,
   GraphViewNodeKind,
-  GraphViewVisibility,
   KnowledgeGraph,
 } from '../types/graph'
-import { GRAPH_VIEW_NODE_KINDS } from '../types/graph'
 
 import {
   isImageFileType,
@@ -76,10 +73,10 @@ import {
   type LayoutPosition,
 } from '../utils/knowledgeGraphLayout'
 import {
-  applyGraphVisibility,
   buildKnowledgeGraphView,
   connectedNodeIds,
-  DEFAULT_GRAPH_VISIBILITY,
+  DEFAULT_SHOW_DOCUMENTS,
+  DEFAULT_VISIBLE_ENTITY_COUNT,
   EMPTY_GRAPH_VIEW,
 } from '../utils/knowledgeGraphView'
 
@@ -87,7 +84,7 @@ type VisualNodeData = {
   label: string
   kind: GraphViewNodeKind
   entityType: string
-  subtitle: string
+  connectionCount: number
   highlighted: boolean
   dimmed: boolean
 }
@@ -106,12 +103,18 @@ const SOURCE_FILTERS: {
 ]
 
 const MAX_MINIMAP_NODES = 500
+const MIN_GRAPH_ZOOM = 0.05
+const MAX_GRAPH_ZOOM = 2
+const FIT_VIEW_OPTIONS = { padding: 0.24, minZoom: MIN_GRAPH_ZOOM, maxZoom: 1.25 }
 
-const NODE_KIND_LABELS: Record<GraphViewNodeKind, string> = {
-  document: 'Documents',
-  entity: 'Entities',
-  relationship: 'Relationships',
-  evidence: 'Evidence',
+const ENTITY_TYPE_COLORS: Record<string, string> = {
+  person: '#3b82f6',
+  organization: '#8b5cf6',
+  location: '#10b981',
+  technology: '#f59e0b',
+  concept: '#06b6d4',
+  acronym: '#0ea5e9',
+  date: '#f43f5e',
 }
 
 const TYPE_STYLES: Record<string, string> = {
@@ -149,13 +152,24 @@ const EntityNode = memo(function EntityNode({
   return (
     <div className={`${nodeFrame(selected, data, 'rounded-full')} ${style}`}>
       <Handle type="target" position={Position.Left} className="!size-2 !border-2 !border-white !bg-indigo-500" />
-      <span className="mb-1 size-2.5 rounded-full bg-indigo-500" />
+      <span
+        className="mb-1 size-2.5 rounded-full"
+        style={{
+          backgroundColor:
+            ENTITY_TYPE_COLORS[data.entityType.toLowerCase()] ?? '#64748b',
+        }}
+      />
       <div className="line-clamp-3 max-w-full break-words text-[11px] font-bold leading-snug text-slate-900 dark:text-white">
         {data.label}
       </div>
       <span className="mt-1 max-w-full truncate rounded-full bg-white/70 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wider text-slate-600 dark:bg-slate-950/50 dark:text-slate-300">
         {data.entityType}
       </span>
+      {data.connectionCount > 0 && (
+        <span className="mt-0.5 text-[8px] text-slate-500 dark:text-slate-400">
+          {data.connectionCount} connection{data.connectionCount === 1 ? '' : 's'}
+        </span>
+      )}
       <Handle type="source" position={Position.Right} className="!size-2 !border-2 !border-white !bg-indigo-500" />
     </div>
   )
@@ -182,53 +196,10 @@ const DocumentNode = memo(function DocumentNode({
   )
 })
 
-const RelationshipNode = memo(function RelationshipNode({
-  data,
-  selected,
-}: NodeProps<VisualFlowNode>) {
-  return (
-    <div
-      className={`${nodeFrame(selected, data, 'rounded-full')} border-violet-300 bg-violet-50 dark:border-violet-800 dark:bg-violet-950`}
-    >
-      <Handle type="target" position={Position.Left} className="!size-2 !border-2 !border-white !bg-violet-500" />
-      <div className="line-clamp-2 max-w-full break-words text-[11px] font-bold leading-snug text-violet-800 dark:text-violet-100">
-        {data.label}
-      </div>
-      <span className="mt-0.5 text-[8px] font-bold uppercase tracking-wider text-violet-600 dark:text-violet-300">
-        Relationship
-      </span>
-      <Handle type="source" position={Position.Right} className="!size-2 !border-2 !border-white !bg-violet-500" />
-    </div>
-  )
-})
-
-const EvidenceNode = memo(function EvidenceNode({
-  data,
-  selected,
-}: NodeProps<VisualFlowNode>) {
-  return (
-    <div
-      className={`${nodeFrame(selected, data, 'rounded-lg')} border-dashed border-amber-300 bg-amber-50 dark:border-amber-700 dark:bg-amber-950`}
-    >
-      <Handle type="target" position={Position.Left} className="!size-2 !border-2 !border-white !bg-amber-500" />
-      <Quote className="mb-0.5 size-3 text-amber-600 dark:text-amber-300" />
-      <div className="max-w-full truncate text-[10px] font-bold text-slate-900 dark:text-white">
-        {data.label}
-      </div>
-      <div className="mt-0.5 line-clamp-2 max-w-full text-[9px] leading-snug text-slate-600 dark:text-slate-300">
-        {data.subtitle}
-      </div>
-      <Handle type="source" position={Position.Right} className="!size-2 !border-2 !border-white !bg-amber-500" />
-    </div>
-  )
-})
-
-const nodeTypes = {
+const nodeTypes: NodeTypes = {
   document: DocumentNode,
   entity: EntityNode,
-  relationship: RelationshipNode,
-  evidence: EvidenceNode,
-} as unknown as NodeTypes
+}
 
 function evidenceLink(evidence: GraphEvidence): string {
   return `/documents/${encodeURIComponent(evidence.document_id)}?chunk=${evidence.chunk_index}`
@@ -262,6 +233,9 @@ function jobSummary(job: GraphRebuildJob): string {
   }
   if (job.status === 'failed') {
     return `Graph generation failed for ${job.failed} selected documents.`
+  }
+  if (job.status === 'cancelled') {
+    return 'Graph generation was cancelled.'
   }
   return 'Generating knowledge graph…'
 }
@@ -314,7 +288,11 @@ const GraphCanvas = memo(function GraphCanvas({
   onPaneClick,
   onNodesChange,
   showHiddenMessage,
-  onShowAllTypes,
+  onClearFilters,
+  entityTypes,
+  visibleEntityCount,
+  totalEntityCount,
+  onShowMore,
 }: {
   nodes: VisualFlowNode[]
   edges: FlowEdge[]
@@ -325,7 +303,11 @@ const GraphCanvas = memo(function GraphCanvas({
   onPaneClick: () => void
   onNodesChange: OnNodesChange<VisualFlowNode>
   showHiddenMessage: boolean
-  onShowAllTypes: () => void
+  onClearFilters: () => void
+  entityTypes: string[]
+  visibleEntityCount: number
+  totalEntityCount: number
+  onShowMore: () => void
 }) {
   return (
     <ReactFlowProvider>
@@ -339,7 +321,11 @@ const GraphCanvas = memo(function GraphCanvas({
         onPaneClick={onPaneClick}
         onNodesChange={onNodesChange}
         showHiddenMessage={showHiddenMessage}
-        onShowAllTypes={onShowAllTypes}
+        onClearFilters={onClearFilters}
+        entityTypes={entityTypes}
+        visibleEntityCount={visibleEntityCount}
+        totalEntityCount={totalEntityCount}
+        onShowMore={onShowMore}
       />
     </ReactFlowProvider>
   )
@@ -355,7 +341,11 @@ const GraphCanvasSurface = memo(function GraphCanvasSurface({
   onPaneClick,
   onNodesChange,
   showHiddenMessage,
-  onShowAllTypes,
+  onClearFilters,
+  entityTypes,
+  visibleEntityCount,
+  totalEntityCount,
+  onShowMore,
 }: {
   nodes: VisualFlowNode[]
   edges: FlowEdge[]
@@ -366,13 +356,44 @@ const GraphCanvasSurface = memo(function GraphCanvasSurface({
   onPaneClick: () => void
   onNodesChange: OnNodesChange<VisualFlowNode>
   showHiddenMessage: boolean
-  onShowAllTypes: () => void
+  onClearFilters: () => void
+  entityTypes: string[]
+  visibleEntityCount: number
+  totalEntityCount: number
+  onShowMore: () => void
 }) {
   const { fitView, zoomTo } = useReactFlow()
   const [zoomPercent, setZoomPercent] = useState(100)
+  const canvasRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas || typeof ResizeObserver === 'undefined') return
+
+    let width = canvas.clientWidth
+    let height = canvas.clientHeight
+    let animationFrame = 0
+    const observer = new ResizeObserver(([entry]) => {
+      if (!entry || (entry.contentRect.width === width && entry.contentRect.height === height)) {
+        return
+      }
+      width = entry.contentRect.width
+      height = entry.contentRect.height
+      window.cancelAnimationFrame(animationFrame)
+      animationFrame = window.requestAnimationFrame(() => {
+        void fitView(FIT_VIEW_OPTIONS)
+      })
+    })
+    observer.observe(canvas)
+
+    return () => {
+      observer.disconnect()
+      window.cancelAnimationFrame(animationFrame)
+    }
+  }, [fitView])
 
   function handleZoom(value: number) {
-    const next = Math.min(200, Math.max(25, value))
+    const next = Math.min(MAX_GRAPH_ZOOM * 100, Math.max(MIN_GRAPH_ZOOM * 100, value))
     setZoomPercent(next)
     void zoomTo(next / 100)
   }
@@ -384,14 +405,14 @@ const GraphCanvasSurface = memo(function GraphCanvasSurface({
   }
 
   return (
-    <div className="relative min-h-0 flex-1">
+    <div ref={canvasRef} className="relative min-h-0 flex-1">
       <div className="absolute left-3 top-3 z-10 flex max-w-[calc(100%-1.5rem)] flex-col gap-2 rounded-xl border border-slate-200 bg-white/95 p-2.5 text-slate-700 shadow-sm dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200">
         <label className="flex items-center gap-2 text-[11px]">
           <span className="w-10 shrink-0 font-medium">Zoom</span>
           <input
             type="range"
-            min={25}
-            max={200}
+            min={MIN_GRAPH_ZOOM * 100}
+            max={MAX_GRAPH_ZOOM * 100}
             step={1}
             value={zoomPercent}
             aria-label="Zoom"
@@ -425,10 +446,10 @@ const GraphCanvasSurface = memo(function GraphCanvasSurface({
             type="button"
             onClick={() => {
               void fitView({
-                padding: 0.2,
+                padding: 0.24,
                 duration: 200,
-                minZoom: 0.25,
-                maxZoom: 1.5,
+                minZoom: MIN_GRAPH_ZOOM,
+                maxZoom: 1.25,
               })
             }}
             className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
@@ -447,18 +468,60 @@ const GraphCanvasSurface = memo(function GraphCanvasSurface({
         </div>
       </div>
 
+      <div className="absolute right-3 top-3 z-10 max-w-[min(15rem,calc(100%-1.5rem))] rounded-xl border border-slate-200 bg-white/95 p-2.5 text-[10px] shadow-sm dark:border-slate-700 dark:bg-slate-900/95">
+        <p className="mb-1 font-semibold text-slate-600 dark:text-slate-300">
+          Entity types
+        </p>
+        <div className="flex flex-wrap gap-x-2 gap-y-1">
+          {entityTypes.map((type) => (
+            <span key={type} className="inline-flex items-center gap-1">
+              <span
+                className="size-2 rounded-full"
+                style={{
+                  backgroundColor:
+                    ENTITY_TYPE_COLORS[type.toLowerCase()] ?? '#64748b',
+                }}
+              />
+              {type}
+            </span>
+          ))}
+        </div>
+        <p className="mt-2 inline-flex items-center gap-1 text-slate-500">
+          <ArrowRight className="size-3 text-violet-500" />
+          Labeled relationship · evidence in inspector
+        </p>
+        <p className="mt-1 inline-flex items-center gap-1 text-slate-500">
+          <span className="w-5 border-t-2 border-emerald-500" />
+          Document mentions entity
+        </p>
+        <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-200 pt-2 dark:border-slate-700">
+          <span className="text-slate-500">
+            Showing {visibleEntityCount} of {totalEntityCount} entities
+          </span>
+          {visibleEntityCount < totalEntityCount && (
+            <button
+              type="button"
+              onClick={onShowMore}
+              className="shrink-0 font-semibold text-indigo-600 hover:underline dark:text-indigo-400"
+            >
+              Show 40 more
+            </button>
+          )}
+        </div>
+      </div>
+
       {showHiddenMessage && (
         <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-white/70 p-6 text-center dark:bg-slate-950/70">
-          <p className="text-sm font-semibold">All node types are hidden</p>
+          <p className="text-sm font-semibold">No entities match these filters</p>
           <p className="mt-1 max-w-xs text-xs text-slate-500">
-            Turn a node type back on, or show every document, entity, relationship, and evidence node.
+            Clear the entity or relationship filter to restore the graph.
           </p>
           <button
             type="button"
-            onClick={onShowAllTypes}
+            onClick={onClearFilters}
             className="mt-3 rounded-lg border border-slate-300 px-3 py-2 text-xs dark:border-slate-700"
           >
-            Show all node types
+            Clear graph filters
           </button>
         </div>
       )}
@@ -466,20 +529,23 @@ const GraphCanvasSurface = memo(function GraphCanvasSurface({
       <ReactFlow
         nodes={nodes}
         edges={edges}
-        onlyRenderVisibleElements={nodes.length > MAX_MINIMAP_NODES}
+        onlyRenderVisibleElements={nodes.length > DEFAULT_VISIBLE_ENTITY_COUNT}
         nodeTypes={nodeTypes}
         onNodeClick={(_event, node) => onNodeClick(node.id)}
         onPaneClick={onPaneClick}
         onNodesChange={onNodesChange}
         onMove={(_event, viewport) => {
           setZoomPercent(
-            Math.min(200, Math.max(25, Math.round(viewport.zoom * 100))),
+            Math.min(
+              MAX_GRAPH_ZOOM * 100,
+              Math.max(MIN_GRAPH_ZOOM * 100, Math.round(viewport.zoom * 100)),
+            ),
           )
         }}
         fitView
-        fitViewOptions={{ padding: 0.3, minZoom: 0.25, maxZoom: 1.25 }}
-        minZoom={0.25}
-        maxZoom={2}
+        fitViewOptions={FIT_VIEW_OPTIONS}
+        minZoom={MIN_GRAPH_ZOOM}
+        maxZoom={MAX_GRAPH_ZOOM}
         nodesDraggable
         nodesConnectable={false}
         elementsSelectable
@@ -500,9 +566,11 @@ const GraphCanvasSurface = memo(function GraphCanvasSurface({
             className="!rounded-lg !border !border-slate-200 dark:!border-slate-700"
             nodeColor={(node) => {
               if (node.type === 'document') return '#10b981'
-              if (node.type === 'relationship') return '#8b5cf6'
-              if (node.type === 'evidence') return '#f59e0b'
-              return '#6366f1'
+              const nodeData = node.data as VisualNodeData
+              return (
+                ENTITY_TYPE_COLORS[nodeData.entityType.toLowerCase()] ??
+                '#64748b'
+              )
             }}
           />
         ) : (
@@ -535,8 +603,13 @@ export function KnowledgeGraphPage() {
   const [forceRebuild, setForceRebuild] = useState(false)
   const [isRequestingRebuild, setIsRequestingRebuild] = useState(false)
   const [rebuildError, setRebuildError] = useState<string | null>(null)
-  const [visibility, setVisibility] = useState<GraphViewVisibility>(
-    DEFAULT_GRAPH_VISIBILITY,
+  const [showDocuments, setShowDocuments] = useState(
+    DEFAULT_SHOW_DOCUMENTS,
+  )
+  const [entityTypeFilter, setEntityTypeFilter] = useState('all')
+  const [relationshipTypeFilter, setRelationshipTypeFilter] = useState('all')
+  const [visibleEntityCount, setVisibleEntityCount] = useState(
+    DEFAULT_VISIBLE_ENTITY_COUNT,
   )
   const [nodeScalePercent, setNodeScalePercent] = useState(100)
   const [layoutVersion, setLayoutVersion] = useState(0)
@@ -557,7 +630,11 @@ export function KnowledgeGraphPage() {
     Boolean(searchQuery)
 
   const job = status?.job ?? null
-  const isJobRunning = job?.status === 'running'
+  const hasEligibleDocuments =
+    status?.documents.some((document) => document.status === 'ready') ?? false
+  const isJobRunning =
+    job?.status === 'running' && hasEligibleDocuments
+  const displayedJob = hasEligibleDocuments ? job : null
   const rebuildBusy = isRequestingRebuild || isJobRunning
 
   useEffect(() => {
@@ -566,6 +643,10 @@ export function KnowledgeGraphPage() {
     }, 250)
     return () => window.clearTimeout(timer)
   }, [queryInput])
+
+  useEffect(() => {
+    setVisibleEntityCount(DEFAULT_VISIBLE_ENTITY_COUNT)
+  }, [selectedDocumentId, sourceFilter, searchQuery, reloadToken])
 
   useEffect(() => {
     let cancelled = false
@@ -617,6 +698,10 @@ export function KnowledgeGraphPage() {
         wasJobRunningRef.current = running
         return next
       } catch {
+        setStatus((current) =>
+          current ? { ...current, job: null } : null,
+        )
+        wasJobRunningRef.current = false
         return null
       } finally {
         statusRequestRef.current = null
@@ -674,13 +759,37 @@ export function KnowledgeGraphPage() {
     [isRequestingRebuild, isJobRunning, forceRebuild, loadStatus],
   )
 
-  const fullView = useMemo(
-    () => (graph ? buildKnowledgeGraphView(graph) : EMPTY_GRAPH_VIEW),
-    [graph],
+  const visibleView = useMemo(
+    () =>
+      graph
+        ? buildKnowledgeGraphView(graph, {
+            includeDocuments: showDocuments,
+            entityType: entityTypeFilter,
+            relationshipType: relationshipTypeFilter,
+            visibleEntityCount,
+          })
+        : EMPTY_GRAPH_VIEW,
+    [
+      graph,
+      showDocuments,
+      entityTypeFilter,
+      relationshipTypeFilter,
+      visibleEntityCount,
+    ],
+  )
+  const layoutNodes = useMemo(
+    () =>
+      visibleView.nodes.map((node) => ({
+        id: node.id,
+        kind: node.kind,
+        connectionCount:
+          node.data.kind === 'entity' ? node.data.connectionCount : 0,
+      })),
+    [visibleView],
   )
   const viewNodeById = useMemo(
-    () => new Map(fullView.nodes.map((node) => [node.id, node])),
-    [fullView],
+    () => new Map(visibleView.nodes.map((node) => [node.id, node])),
+    [visibleView],
   )
   const entityById = useMemo(
     () => new Map((graph?.nodes ?? []).map((node) => [node.id, node])),
@@ -692,20 +801,22 @@ export function KnowledgeGraphPage() {
     }
   }, [selectedNodeId, viewNodeById])
 
-  const visibleView = useMemo(
-    () => applyGraphVisibility(fullView, visibility),
-    [fullView, visibility],
-  )
   const nodeScale = nodeScalePercent / 100
   const layout = useMemo(
     () =>
-      layoutKnowledgeGraph(visibleView.nodes, visibleView.edges, {
+      layoutKnowledgeGraph(layoutNodes, visibleView.edges, {
         nodeSize: Math.round(124 * nodeScale),
         pinned: pinnedRef.current,
       }),
-    [visibleView, nodeScale, layoutVersion],
+    [layoutNodes, visibleView.edges, nodeScale, layoutVersion],
   )
-  const positions = dragPositions ?? layout
+  const positions = useMemo(() => {
+    const current = new Map(layout)
+    for (const [nodeId, position] of dragPositions ?? []) {
+      if (current.has(nodeId)) current.set(nodeId, position)
+    }
+    return current
+  }, [layout, dragPositions])
   const highlightedIds = useMemo(
     () => connectedNodeIds(visibleView, selectedNodeId),
     [visibleView, selectedNodeId],
@@ -714,11 +825,11 @@ export function KnowledgeGraphPage() {
   const flowNodes = useMemo<VisualFlowNode[]>(() => {
     const hasSelection = Boolean(selectedNodeId)
     return visibleView.nodes.map((node) => {
-      const size = nodeDimensions(node.kind, nodeScale)
+      const connectionCount =
+        node.data.kind === 'entity' ? node.data.connectionCount : 0
+      const size = nodeDimensions(node.kind, nodeScale, connectionCount)
       const position = positions.get(node.id) ?? { x: 0, y: 0 }
       const highlighted = hasSelection && highlightedIds.has(node.id)
-      const subtitle =
-        node.data.kind === 'evidence' ? node.data.evidence.sentence : ''
       const entityType =
         node.data.kind === 'entity' ? node.data.entityType : node.kind
       return {
@@ -729,7 +840,7 @@ export function KnowledgeGraphPage() {
           label: node.label,
           kind: node.kind,
           entityType,
-          subtitle,
+          connectionCount,
           highlighted,
           dimmed: hasSelection && !highlighted,
         },
@@ -758,14 +869,15 @@ export function KnowledgeGraphPage() {
           ? '#10b981'
           : edge.kind === 'relation'
             ? '#8b5cf6'
-            : edge.kind === 'supports'
-              ? '#f59e0b'
-              : '#64748b'
+            : '#64748b'
       return {
         id: edge.id,
         source: edge.source,
         target: edge.target,
         type: 'bezier',
+        label: edge.relation,
+        labelStyle: { fill: dimmed ? '#94a3b8' : color, fontSize: 10 },
+        labelBgStyle: { fill: '#ffffff', fillOpacity: 0.9 },
         animated: touches,
         markerEnd: {
           type: MarkerType.ArrowClosed,
@@ -814,18 +926,19 @@ export function KnowledgeGraphPage() {
     setLayoutVersion((version) => version + 1)
   }, [])
 
-  const toggleNodeKind = useCallback((kind: GraphViewNodeKind) => {
+  const clearGraphFilters = useCallback(() => {
     setDragPositions(null)
-    setVisibility((current) => ({ ...current, [kind]: !current[kind] }))
-  }, [])
-
-  const showAllNodeTypes = useCallback(() => {
-    setDragPositions(null)
-    setVisibility(DEFAULT_GRAPH_VISIBILITY)
+    setEntityTypeFilter('all')
+    setRelationshipTypeFilter('all')
   }, [])
 
   const handlePaneClick = useCallback(() => {
     setSelectedNodeId(null)
+  }, [])
+
+  const selectGraphNode = useCallback((nodeId: string) => {
+    if (nodeId.startsWith('document:')) setShowDocuments(true)
+    setSelectedNodeId(nodeId)
   }, [])
 
   const nodeNames = useMemo(
@@ -914,6 +1027,41 @@ export function KnowledgeGraphPage() {
     return [{ id: selectedDocumentId, filename: 'Selected document' }, ...base]
   }, [readyDocuments, documents, selectedDocumentId])
 
+  const entityTypes = useMemo(
+    () =>
+      [...new Set((graph?.nodes ?? []).map((node) => node.entity_type))].sort(
+        (left, right) => left.localeCompare(right),
+      ),
+    [graph],
+  )
+  const relationshipTypes = useMemo(
+    () =>
+      [...new Set((graph?.edges ?? []).map((edge) => edge.relation))].sort(
+        (left, right) => left.localeCompare(right),
+      ),
+    [graph],
+  )
+  const totalEntityCount = useMemo(
+    () =>
+      (graph?.nodes ?? []).filter(
+        (node) =>
+          entityTypeFilter === 'all' ||
+          node.entity_type.toLowerCase() === entityTypeFilter.toLowerCase(),
+      ).length,
+    [graph, entityTypeFilter],
+  )
+  const visibleEntityTypes = useMemo(
+    () =>
+      [
+        ...new Set(
+          visibleView.nodes.flatMap((node) =>
+            node.data.kind === 'entity' ? [node.data.entityType] : [],
+          ),
+        ),
+      ].sort((left, right) => left.localeCompare(right)),
+    [visibleView],
+  )
+
   function handleDocumentChange(value: string) {
     setSelectedNodeId(null)
     setSearchParams(value ? { document: value } : {})
@@ -932,10 +1080,10 @@ export function KnowledgeGraphPage() {
     return match ? match.source_type.toUpperCase() : null
   }
 
-  const allTypesHidden =
+  const noVisibleEntities =
     graph !== null &&
     graph.nodes.length > 0 &&
-    visibleView.nodes.length === 0
+    !visibleView.nodes.some((node) => node.kind === 'entity')
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -947,9 +1095,8 @@ export function KnowledgeGraphPage() {
                 Knowledge graph
               </h2>
               <p className="mt-1 max-w-2xl text-xs text-slate-500 dark:text-slate-400">
-                Explore documents, entities, relationships, and source evidence
-                extracted from your indexed PDFs, slides, OCR images, and saved
-                web sources.
+                Explore connected entities and their source-backed relationships.
+                Documents are optional; evidence stays available in the inspector.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1022,24 +1169,53 @@ export function KnowledgeGraphPage() {
 
             <div
               role="group"
-              aria-label="Filter by node type"
-              className="flex flex-wrap gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1 dark:border-slate-800 dark:bg-slate-950"
+              aria-label="Graph filters"
+              className="flex flex-wrap items-center gap-2"
             >
-              {GRAPH_VIEW_NODE_KINDS.map((kind) => (
-                <button
-                  key={kind}
-                  type="button"
-                  aria-pressed={visibility[kind]}
-                  onClick={() => toggleNodeKind(kind)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                    visibility[kind]
-                      ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white'
-                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400'
-                  }`}
-                >
-                  {NODE_KIND_LABELS[kind]}
-                </button>
-              ))}
+              <select
+                aria-label="Filter by entity type"
+                value={entityTypeFilter}
+                onChange={(event) => {
+                  setEntityTypeFilter(event.target.value)
+                  setSelectedNodeId(null)
+                }}
+                className="max-w-[180px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+              >
+                <option value="all">All entity types</option>
+                {entityTypes.map((type) => (
+                  <option key={type} value={type}>
+                    {type}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter by relationship type"
+                value={relationshipTypeFilter}
+                onChange={(event) => {
+                  setRelationshipTypeFilter(event.target.value)
+                  setSelectedNodeId(null)
+                }}
+                className="max-w-[220px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+              >
+                <option value="all">All relationship types</option>
+                {relationshipTypes.map((type) => (
+                  <option key={type} value={type}>
+                    {type}
+                  </option>
+                ))}
+              </select>
+              <label className="flex items-center gap-2 text-xs text-slate-500">
+                <input
+                  type="checkbox"
+                  checked={showDocuments}
+                  onChange={(event) => {
+                    setShowDocuments(event.target.checked)
+                    setSelectedNodeId(null)
+                  }}
+                  className="size-3.5 accent-indigo-600"
+                />
+                Show source documents
+              </label>
             </div>
 
             <select
@@ -1079,6 +1255,17 @@ export function KnowledgeGraphPage() {
               )}
             </div>
 
+            {(entityTypeFilter !== 'all' ||
+              relationshipTypeFilter !== 'all') && (
+              <button
+                type="button"
+                onClick={clearGraphFilters}
+                className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-600 dark:border-slate-700 dark:text-slate-300"
+              >
+                Clear graph filters
+              </button>
+            )}
+
             <label className="flex items-center gap-2 text-xs text-slate-500">
               <input
                 type="checkbox"
@@ -1102,51 +1289,54 @@ export function KnowledgeGraphPage() {
 
           {status && (
             <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-950">
-              {job ? (
+              {displayedJob ? (
                 <>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-medium text-slate-700 dark:text-slate-200">
-                      {job.status === 'running' ? (
+                      {displayedJob.status === 'running' ? (
                         <>
                           <Loader2 className="mr-1 inline size-3.5 animate-spin" />
-                          Generating graph: {job.processed}/{job.total}
-                          {job.current_document
-                            ? ` · ${job.current_document}`
+                          Generating graph: {displayedJob.processed}/{displayedJob.total}
+                          {displayedJob.current_document
+                            ? ` · ${displayedJob.current_document}`
+                            : ''}
+                          {displayedJob.total_batches > 0
+                            ? ` · batch ${displayedJob.current_batch}/${displayedJob.total_batches}`
                             : ''}
                         </>
                       ) : (
-                        jobSummary(job)
+                        jobSummary(displayedJob)
                       )}
                     </span>
                     <span className="text-slate-500">
-                      {job.succeeded} succeeded · {job.failed} failed ·{' '}
-                      {job.skipped} skipped
+                      {displayedJob.succeeded} succeeded · {displayedJob.failed} failed ·{' '}
+                      {displayedJob.skipped} skipped
                     </span>
                   </div>
-                  {job.status === 'running' && (
+                  {displayedJob.status === 'running' && (
                     <div
                       role="progressbar"
                       aria-label="Graph generation progress"
                       aria-valuemin={0}
-                      aria-valuemax={job.total}
-                      aria-valuenow={job.processed}
+                      aria-valuemax={displayedJob.total}
+                      aria-valuenow={displayedJob.processed}
                       className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800"
                     >
                       <div
                         className="h-full rounded-full bg-indigo-500 transition-all"
                         style={{
                           width: `${
-                            job.total
-                              ? Math.min(100, (job.processed / job.total) * 100)
+                            displayedJob.total
+                              ? Math.min(100, (displayedJob.processed / displayedJob.total) * 100)
                               : 0
                           }%`,
                         }}
                       />
                     </div>
                   )}
-                  {job.errors.length > 0 && (
+                  {displayedJob.errors.length > 0 && (
                     <ul className="mt-2 space-y-1">
-                      {job.errors.map((item, index) => (
+                      {displayedJob.errors.map((item, index) => (
                         <li
                           key={`${item.document_id}-${index}`}
                           className="rounded bg-red-50 px-2 py-1 text-red-700 dark:bg-red-950/40 dark:text-red-300"
@@ -1314,11 +1504,21 @@ export function KnowledgeGraphPage() {
                 nodeScalePercent={nodeScalePercent}
                 onNodeScalePercent={handleNodeScale}
                 onResetLayout={handleResetLayout}
-                onNodeClick={setSelectedNodeId}
+                onNodeClick={selectGraphNode}
                 onPaneClick={handlePaneClick}
                 onNodesChange={handleNodesChange}
-                showHiddenMessage={allTypesHidden}
-                onShowAllTypes={showAllNodeTypes}
+                showHiddenMessage={noVisibleEntities}
+                onClearFilters={clearGraphFilters}
+                entityTypes={visibleEntityTypes}
+                visibleEntityCount={visibleView.nodes.filter(
+                  (node) => node.kind === 'entity',
+                ).length}
+                totalEntityCount={totalEntityCount}
+                onShowMore={() =>
+                  setVisibleEntityCount(
+                    (count) => count + DEFAULT_VISIBLE_ENTITY_COUNT,
+                  )
+                }
               />
             </>
           ) : null}
@@ -1338,7 +1538,7 @@ export function KnowledgeGraphPage() {
                 documentName={documentName}
                 documentSourceType={documentSourceType}
                 onClose={() => setSelectedNodeId(null)}
-                onSelectNode={setSelectedNodeId}
+                onSelectNode={selectGraphNode}
               />
             ) : selectedViewNode?.data.kind === 'document' ? (
               <DocumentInspector
@@ -1346,51 +1546,42 @@ export function KnowledgeGraphPage() {
                 graph={graph}
                 sourceLabel={documentSourceType(selectedViewNode.data.documentId)}
                 onClose={() => setSelectedNodeId(null)}
-                onSelectNode={setSelectedNodeId}
-              />
-            ) : selectedViewNode?.data.kind === 'relationship' ? (
-              <RelationshipInspector
-                node={selectedViewNode}
-                graph={graph}
-                nodeNames={nodeNames}
-                onClose={() => setSelectedNodeId(null)}
-                onSelectNode={setSelectedNodeId}
-              />
-            ) : selectedViewNode?.data.kind === 'evidence' ? (
-              <EvidenceInspector
-                node={selectedViewNode}
-                graph={graph}
-                nodeNames={nodeNames}
-                onClose={() => setSelectedNodeId(null)}
-                onSelectNode={setSelectedNodeId}
+                onSelectNode={selectGraphNode}
               />
             ) : (
               <div>
                 <h3 className="text-sm font-semibold">Explore the graph</h3>
                 <p className="mt-2 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                  Select a document, entity, relationship, or evidence node to
-                  inspect its connections and the source text behind them.
+                  Select an entity to inspect its relationships and supporting
+                  source evidence.
                 </p>
                 <p className="mt-3 text-[11px] text-slate-400">
-                  Node positions come from the links between documents, shared
-                  entities, relationships, and evidence. Drag a node to pin it.
+                  Relationship direction is preserved. Drag an entity to pin
+                  it; source documents can be shown from the graph filters.
                 </p>
-                {graph.nodes.length > 0 && (
+                {visibleView.nodes.some((node) => node.kind === 'entity') && (
                   <ul className="mt-4 space-y-1">
-                    {graph.nodes.slice(0, 15).map((node) => (
-                      <li key={node.id}>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedNodeId(node.id)}
-                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-                        >
-                          <span className="truncate">{node.name}</span>
-                          <span className="shrink-0 text-[10px] uppercase text-slate-400">
-                            {node.entity_type}
-                          </span>
-                        </button>
-                      </li>
-                    ))}
+                    {visibleView.nodes
+                      .filter(
+                        (node): node is GraphViewNode & {
+                          data: Extract<GraphViewNode['data'], { kind: 'entity' }>
+                        } => node.data.kind === 'entity',
+                      )
+                      .slice(0, 15)
+                      .map((node) => (
+                        <li key={node.id}>
+                          <button
+                            type="button"
+                            onClick={() => selectGraphNode(node.id)}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                          >
+                            <span className="truncate">{node.data.name}</span>
+                            <span className="shrink-0 text-[10px] uppercase text-slate-400">
+                              {node.data.entityType}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
                   </ul>
                 )}
               </div>
@@ -1531,28 +1722,15 @@ function EntityInspector({
                   <p className="flex flex-wrap items-center gap-1 text-xs font-medium">
                     <span>{outgoing ? entity.name : otherName}</span>
                     <ArrowRight className="size-3 text-slate-400" />
-                    <button
-                      type="button"
-                      onClick={() => onSelectNode(`relationship:${edge.id}`)}
-                      className="text-indigo-600 hover:underline dark:text-indigo-400"
-                    >
+                    <span className="text-indigo-600 dark:text-indigo-400">
                       {edge.relation}
-                    </button>
+                    </span>
                     <ArrowRight className="size-3 text-slate-400" />
                     <span>{outgoing ? otherName : entity.name}</span>
                   </p>
                   <ul className="mt-3 space-y-2">
                     {edge.evidence.map((evidence, index) => (
                       <li key={`${edge.id}-${evidence.document_id}-${evidence.chunk_index}-${index}`}>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onSelectNode(`evidence:${edge.id}:${index}`)
-                          }
-                          className="mb-1 text-[10px] font-medium text-amber-700 hover:underline dark:text-amber-300"
-                        >
-                          Show evidence node
-                        </button>
                         <EvidenceQuote evidence={evidence} />
                       </li>
                     ))}
@@ -1644,173 +1822,10 @@ function DocumentInspector({
           <ul className="mt-2 space-y-2">
             {evidence.map(({ item, index, edge }) => (
               <li key={`${edge.id}-${index}`}>
-                <button
-                  type="button"
-                  onClick={() => onSelectNode(`evidence:${edge.id}:${index}`)}
-                  className="mb-1 text-[10px] font-medium text-amber-700 hover:underline dark:text-amber-300"
-                >
-                  {item.slide != null
-                    ? `Slide ${item.slide}`
-                    : item.page != null
-                      ? `Page ${item.page}`
-                      : 'Excerpt'}{' '}
-                  · Chunk {item.chunk_index + 1}
-                </button>
                 <EvidenceQuote evidence={item} />
               </li>
             ))}
           </ul>
-        )}
-      </section>
-    </div>
-  )
-}
-
-function RelationshipInspector({
-  node,
-  graph,
-  nodeNames,
-  onClose,
-  onSelectNode,
-}: {
-  node: GraphViewNode
-  graph: KnowledgeGraph
-  nodeNames: Map<string, string>
-  onClose: () => void
-  onSelectNode: (nodeId: string) => void
-}) {
-  if (node.data.kind !== 'relationship') return null
-  const data = node.data
-  const edge = graph.edges.find((item) => item.id === data.relationshipId)
-  const sourceName = nodeNames.get(data.sourceEntityId) ?? 'Unknown'
-  const targetName = nodeNames.get(data.targetEntityId) ?? 'Unknown'
-  return (
-    <div>
-      <InspectorHeader
-        title={data.relation}
-        meta="Relationship"
-        onClose={onClose}
-      />
-      <p className="mt-3 flex flex-wrap items-center gap-1 text-xs font-medium">
-        <button
-          type="button"
-          onClick={() => onSelectNode(data.sourceEntityId)}
-          className="hover:text-indigo-600 hover:underline"
-        >
-          {sourceName}
-        </button>
-        <ArrowRight className="size-3 text-slate-400" />
-        <span className="text-indigo-600 dark:text-indigo-400">
-          {data.relation}
-        </span>
-        <ArrowRight className="size-3 text-slate-400" />
-        <button
-          type="button"
-          onClick={() => onSelectNode(data.targetEntityId)}
-          className="hover:text-indigo-600 hover:underline"
-        >
-          {targetName}
-        </button>
-      </p>
-      <section className="mt-5">
-        <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-          Source evidence ({edge?.evidence.length ?? 0})
-        </h4>
-        {edge && edge.evidence.length > 0 ? (
-          <ul className="mt-2 space-y-2">
-            {edge.evidence.map((evidence, index) => (
-              <li key={`${edge.id}-${index}`}>
-                <button
-                  type="button"
-                  onClick={() => onSelectNode(`evidence:${edge.id}:${index}`)}
-                  className="mb-1 text-[10px] font-medium text-amber-700 hover:underline dark:text-amber-300"
-                >
-                  Show evidence node
-                </button>
-                <EvidenceQuote evidence={evidence} />
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="mt-2 text-xs text-slate-500">
-            No source sentence was stored for this relationship.
-          </p>
-        )}
-        {edge && edge.evidence_count > edge.evidence.length && (
-          <p className="mt-2 text-[11px] text-slate-400">
-            Showing {edge.evidence.length} of {edge.evidence_count} excerpts.
-          </p>
-        )}
-      </section>
-    </div>
-  )
-}
-
-function EvidenceInspector({
-  node,
-  graph,
-  nodeNames,
-  onClose,
-  onSelectNode,
-}: {
-  node: GraphViewNode
-  graph: KnowledgeGraph
-  nodeNames: Map<string, string>
-  onClose: () => void
-  onSelectNode: (nodeId: string) => void
-}) {
-  if (node.data.kind !== 'evidence') return null
-  const { evidence, relationshipId } = node.data
-  const edge = graph.edges.find((item) => item.id === relationshipId)
-  const sourceName = edge ? (nodeNames.get(edge.source) ?? 'Unknown') : null
-  const targetName = edge ? (nodeNames.get(edge.target) ?? 'Unknown') : null
-  return (
-    <div>
-      <InspectorHeader
-        title={node.label}
-        meta="Evidence"
-        onClose={onClose}
-      />
-      <div className="mt-4">
-        <EvidenceQuote evidence={evidence} />
-      </div>
-      <section className="mt-5 space-y-2 text-xs">
-        <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-          Connected nodes
-        </h4>
-        <button
-          type="button"
-          onClick={() => onSelectNode(`document:${evidence.document_id}`)}
-          className="block text-left font-medium text-emerald-700 hover:underline dark:text-emerald-300"
-        >
-          Document: {evidence.document_name}
-        </button>
-        {edge && (
-          <button
-            type="button"
-            onClick={() => onSelectNode(`relationship:${edge.id}`)}
-            className="block text-left font-medium text-violet-700 hover:underline dark:text-violet-300"
-          >
-            Relationship: {sourceName} {edge.relation} {targetName}
-          </button>
-        )}
-        {edge && (
-          <div className="flex flex-wrap gap-1.5 pt-1">
-            <button
-              type="button"
-              onClick={() => onSelectNode(edge.source)}
-              className="rounded-full border border-slate-200 px-2 py-1 text-[11px] dark:border-slate-700"
-            >
-              {sourceName}
-            </button>
-            <button
-              type="button"
-              onClick={() => onSelectNode(edge.target)}
-              className="rounded-full border border-slate-200 px-2 py-1 text-[11px] dark:border-slate-700"
-            >
-              {targetName}
-            </button>
-          </div>
         )}
       </section>
     </div>

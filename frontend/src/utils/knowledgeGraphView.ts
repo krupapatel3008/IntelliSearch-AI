@@ -1,100 +1,79 @@
 import type {
-  GraphEvidence,
   GraphView,
   GraphViewEdge,
   GraphViewNode,
-  GraphViewVisibility,
   KnowledgeGraph,
 } from '../types/graph'
 
+export const DEFAULT_VISIBLE_ENTITY_COUNT = 40
 export const EMPTY_GRAPH_VIEW: GraphView = { nodes: [], edges: [] }
 
-export const DEFAULT_GRAPH_VISIBILITY: GraphViewVisibility = {
-  document: true,
-  entity: true,
-  relationship: true,
-  evidence: true,
-}
+export const DEFAULT_SHOW_DOCUMENTS = false
 
-function evidenceLabel(evidence: GraphEvidence): string {
-  const location =
-    evidence.slide != null
-      ? `Slide ${evidence.slide}`
-      : evidence.page != null
-        ? `Page ${evidence.page}`
-        : 'Excerpt'
-  return `${location} · Chunk ${evidence.chunk_index + 1}`
+export interface KnowledgeGraphViewOptions {
+  includeDocuments?: boolean
+  entityType?: string
+  relationshipType?: string
+  visibleEntityCount?: number
 }
 
 /**
- * Project the knowledge-graph API payload into document, entity, relationship,
- * and evidence nodes. Documents connect only through the entities they share.
- * Evidence nodes carry the stored sentence, page, and chunk.
+ * Project the API graph into direct entity relationships. Source documents are
+ * optional; supporting evidence remains attached to relationships in the API
+ * graph and is shown in the entity inspector rather than as canvas nodes.
  */
-export function buildKnowledgeGraphView(graph: KnowledgeGraph): GraphView {
-  const entities = [...graph.nodes].sort(
-    (left, right) =>
-      left.name.localeCompare(right.name) || left.id.localeCompare(right.id),
+export function buildKnowledgeGraphView(
+  graph: KnowledgeGraph,
+  options: KnowledgeGraphViewOptions = {},
+): GraphView {
+  const entityType = options.entityType?.toLocaleLowerCase()
+  const relationshipType = options.relationshipType?.toLocaleLowerCase()
+  const visibleEntityCount = Number.isFinite(options.visibleEntityCount)
+    ? Math.max(1, Math.floor(options.visibleEntityCount!))
+    : DEFAULT_VISIBLE_ENTITY_COUNT
+
+  const eligibleEntities = graph.nodes.filter(
+    (entity) =>
+      !entityType ||
+      entityType === 'all' ||
+      entity.entity_type.toLocaleLowerCase() === entityType,
   )
-  const entityIds = new Set(entities.map((entity) => entity.id))
-  const filenameById = new Map(
-    graph.documents.map((document) => [document.id, document.filename]),
+  const eligibleIds = new Set(eligibleEntities.map((entity) => entity.id))
+  const eligibleRelationships = graph.edges.filter(
+    (edge) =>
+      eligibleIds.has(edge.source) &&
+      eligibleIds.has(edge.target) &&
+      (!relationshipType ||
+        relationshipType === 'all' ||
+        edge.relation.toLocaleLowerCase() === relationshipType),
   )
 
-  const referencedDocumentIds = new Set<string>()
-  const entityIdsByDocument = new Map<string, string[]>()
-  for (const entity of entities) {
-    for (const documentId of entity.document_ids) {
-      referencedDocumentIds.add(documentId)
-      const documentEntityIds = entityIdsByDocument.get(documentId) ?? []
-      documentEntityIds.push(entity.id)
-      entityIdsByDocument.set(documentId, documentEntityIds)
+  const connectionCounts = new Map<string, number>()
+  for (const relationship of eligibleRelationships) {
+    connectionCounts.set(
+      relationship.source,
+      (connectionCounts.get(relationship.source) ?? 0) + 1,
+    )
+    if (relationship.target !== relationship.source) {
+      connectionCounts.set(
+        relationship.target,
+        (connectionCounts.get(relationship.target) ?? 0) + 1,
+      )
     }
   }
 
-  const relationships = [...graph.edges]
-    .filter(
-      (edge) => entityIds.has(edge.source) && entityIds.has(edge.target),
-    )
+  const entities = [...eligibleEntities]
     .sort(
       (left, right) =>
-        left.relation.localeCompare(right.relation) ||
+        (connectionCounts.get(right.id) ?? 0) -
+          (connectionCounts.get(left.id) ?? 0) ||
+        right.document_count - left.document_count ||
+        right.mention_count - left.mention_count ||
+        left.name.localeCompare(right.name) ||
         left.id.localeCompare(right.id),
     )
-
-  const evidenceByDocument = new Map<string, GraphEvidence>()
-  for (const relationship of relationships) {
-    for (const evidence of relationship.evidence) {
-      referencedDocumentIds.add(evidence.document_id)
-      if (!evidenceByDocument.has(evidence.document_id)) {
-        evidenceByDocument.set(evidence.document_id, evidence)
-      }
-    }
-  }
-
-  const documentNodes: GraphViewNode[] = [...referencedDocumentIds]
-    .map((documentId) => {
-      const filename =
-        filenameById.get(documentId) ??
-        evidenceByDocument.get(documentId)?.document_name ??
-        'Unknown document'
-      return {
-        id: `document:${documentId}`,
-        kind: 'document' as const,
-        label: filename,
-        data: {
-          kind: 'document' as const,
-          documentId,
-          filename,
-          entityIds: entityIdsByDocument.get(documentId) ?? [],
-        },
-      }
-    })
-    .sort(
-      (left, right) =>
-        left.label.localeCompare(right.label) || left.id.localeCompare(right.id),
-    )
-
+    .slice(0, visibleEntityCount)
+  const entityIds = new Set(entities.map((entity) => entity.id))
   const entityNodes: GraphViewNode[] = entities.map((entity) => ({
     id: entity.id,
     kind: 'entity',
@@ -107,114 +86,81 @@ export function buildKnowledgeGraphView(graph: KnowledgeGraph): GraphView {
       mentionCount: entity.mention_count,
       documentCount: entity.document_count,
       documentIds: [...entity.document_ids],
+      connectionCount: connectionCounts.get(entity.id) ?? 0,
     },
   }))
 
-  const relationshipNodes: GraphViewNode[] = []
-  const evidenceNodes: GraphViewNode[] = []
-  const edges: GraphViewEdge[] = []
+  const relationships = eligibleRelationships.filter(
+    (edge) => entityIds.has(edge.source) && entityIds.has(edge.target),
+  )
+  const relationEdges: GraphViewEdge[] = relationships.map((edge) => ({
+    id: `relation:${edge.id}`,
+    source: edge.source,
+    target: edge.target,
+    kind: 'relation',
+    relation: edge.relation,
+  }))
 
-  for (const document of documentNodes) {
-    if (document.data.kind !== 'document') continue
-    for (const entityId of document.data.entityIds) {
-      edges.push({
-        id: `mentions:${document.data.documentId}:${entityId}`,
-        source: document.id,
-        target: entityId,
-        kind: 'mentions',
-      })
-    }
+  if (options.includeDocuments !== true) {
+    return { nodes: entityNodes, edges: relationEdges }
   }
 
+  const filenameById = new Map(
+    graph.documents.map((document) => [document.id, document.filename]),
+  )
+  const entityIdsByDocument = new Map<string, Set<string>>()
+  const addDocumentEntity = (documentId: string, entityId: string) => {
+    const linkedEntities = entityIdsByDocument.get(documentId) ?? new Set()
+    linkedEntities.add(entityId)
+    entityIdsByDocument.set(documentId, linkedEntities)
+  }
+
+  for (const entity of entities) {
+    for (const documentId of entity.document_ids) {
+      addDocumentEntity(documentId, entity.id)
+    }
+  }
   for (const relationship of relationships) {
-    const relationshipNodeId = `relationship:${relationship.id}`
-    relationshipNodes.push({
-      id: relationshipNodeId,
-      kind: 'relationship',
-      label: relationship.relation,
-      data: {
-        kind: 'relationship',
-        relationshipId: relationship.id,
-        relation: relationship.relation,
-        sourceEntityId: relationship.source,
-        targetEntityId: relationship.target,
-        evidenceCount: relationship.evidence_count,
-      },
-    })
-
-    if (relationship.source === relationship.target) {
-      edges.push({
-        id: `relation:${relationship.id}`,
-        source: relationship.source,
-        target: relationshipNodeId,
-        kind: 'relation',
-      })
-    } else {
-      edges.push({
-        id: `relation-out:${relationship.id}`,
-        source: relationship.source,
-        target: relationshipNodeId,
-        kind: 'relation',
-      })
-      edges.push({
-        id: `relation-in:${relationship.id}`,
-        source: relationshipNodeId,
-        target: relationship.target,
-        kind: 'relation',
-      })
-    }
-
-    relationship.evidence.forEach((evidence, index) => {
-      const evidenceNodeId = `evidence:${relationship.id}:${index}`
-      evidenceNodes.push({
-        id: evidenceNodeId,
-        kind: 'evidence',
-        label: evidenceLabel(evidence),
-        data: {
-          kind: 'evidence',
-          evidence,
-          relationshipId: relationship.id,
-        },
-      })
-      edges.push({
-        id: `supports:${relationship.id}:${index}`,
-        source: relationshipNodeId,
-        target: evidenceNodeId,
-        kind: 'supports',
-      })
-      if (referencedDocumentIds.has(evidence.document_id)) {
-        edges.push({
-          id: `sourced:${relationship.id}:${index}`,
-          source: evidenceNodeId,
-          target: `document:${evidence.document_id}`,
-          kind: 'sourced-from',
-        })
+    for (const evidence of relationship.evidence) {
+      addDocumentEntity(evidence.document_id, relationship.source)
+      addDocumentEntity(evidence.document_id, relationship.target)
+      if (!filenameById.has(evidence.document_id)) {
+        filenameById.set(evidence.document_id, evidence.document_name)
       }
-    })
+    }
   }
 
-  return {
-    nodes: [
-      ...documentNodes,
-      ...entityNodes,
-      ...relationshipNodes,
-      ...evidenceNodes,
-    ],
-    edges,
-  }
-}
+  const documentNodes: GraphViewNode[] = [...entityIdsByDocument.entries()]
+    .map(([documentId, linkedEntities]) => ({
+      id: `document:${documentId}`,
+      kind: 'document' as const,
+      label: filenameById.get(documentId) ?? 'Unknown document',
+      data: {
+        kind: 'document' as const,
+        documentId,
+        filename: filenameById.get(documentId) ?? 'Unknown document',
+        entityIds: [...linkedEntities].sort(),
+      },
+    }))
+    .sort(
+      (left, right) =>
+        left.label.localeCompare(right.label) || left.id.localeCompare(right.id),
+    )
 
-export function applyGraphVisibility(
-  view: GraphView,
-  visibility: GraphViewVisibility,
-): GraphView {
-  const nodes = view.nodes.filter((node) => visibility[node.kind])
-  const visibleIds = new Set(nodes.map((node) => node.id))
+  const documentEdges: GraphViewEdge[] = documentNodes.flatMap((document) => {
+    if (document.data.kind !== 'document') return []
+    const { documentId, entityIds } = document.data
+    return entityIds.map((entityId) => ({
+      id: `mentions:${documentId}:${entityId}`,
+      source: document.id,
+      target: entityId,
+      kind: 'mentions' as const,
+    }))
+  })
+
   return {
-    nodes,
-    edges: view.edges.filter(
-      (edge) => visibleIds.has(edge.source) && visibleIds.has(edge.target),
-    ),
+    nodes: [...documentNodes, ...entityNodes],
+    edges: [...documentEdges, ...relationEdges],
   }
 }
 

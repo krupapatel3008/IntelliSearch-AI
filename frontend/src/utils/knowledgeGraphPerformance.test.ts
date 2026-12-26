@@ -66,34 +66,26 @@ describe('knowledge graph performance', () => {
       )
       const start = performance.now()
       const view = buildKnowledgeGraphView(graph)
+      const firstNodeId = view.nodes[0].id
       const fixedPosition = { x: 17, y: 23 }
       const positions = layoutKnowledgeGraph(view.nodes, view.edges, {
-        pinned: new Map([['e0', fixedPosition]]),
+        pinned: new Map([[firstNodeId, fixedPosition]]),
       })
       const elapsedMs = performance.now() - start
 
-      expect(view.nodes).toHaveLength(
-        documentCount +
-          entityCount +
-          relationshipCount +
-          relationshipCount * evidencePerRelationship,
-      )
-      expect(
-        view.nodes.filter((node) => node.kind === 'relationship'),
-      ).toHaveLength(relationshipCount)
-      expect(
-        view.nodes.filter((node) => node.kind === 'evidence'),
-      ).toHaveLength(relationshipCount * evidencePerRelationship)
+      expect(view.nodes).toHaveLength(Math.min(40, entityCount))
+      expect(view.nodes.every((node) => node.kind === 'entity')).toBe(true)
       expect(
         view.edges.filter((edge) => edge.kind === 'relation'),
-      ).toHaveLength(relationshipCount * 2)
+      ).toHaveLength(view.edges.length)
+      expect(view.edges.length).toBeLessThanOrEqual(relationshipCount)
       expect(positions.size).toBe(view.nodes.length)
       expect(
         [...positions.values()].every(
           (position) => Number.isFinite(position.x) && Number.isFinite(position.y),
         ),
       ).toBe(true)
-      expect(positions.get('e0')).toEqual(fixedPosition)
+      expect(positions.get(firstNodeId)).toEqual(fixedPosition)
       if (view.nodes.length > 300) {
         expect(elapsedMs).toBeLessThan(1_500)
       }

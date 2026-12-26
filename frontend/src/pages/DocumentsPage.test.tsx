@@ -31,6 +31,8 @@ const completedGraphJob: GraphRebuildJob = {
   skipped: 0,
   failed: 0,
   current_document: null,
+  current_batch: 0,
+  total_batches: 0,
   force: true,
   started_at: '2026-12-15T12:00:00Z',
   finished_at: '2026-12-15T12:00:01Z',

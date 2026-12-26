@@ -779,6 +779,8 @@ describe('knowledge graph rebuild and web source api', () => {
         skipped: 0,
         failed: 0,
         current_document: null,
+        current_batch: 0,
+        total_batches: 0,
         force: true,
         started_at: null,
         finished_at: null,

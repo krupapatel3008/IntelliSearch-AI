@@ -5,6 +5,8 @@ export interface GraphNode {
   mention_count: number
   document_count: number
   document_ids: string[]
+  aliases?: string[]
+  confidence?: number | null
 }
 
 export interface GraphEvidence {
@@ -17,6 +19,8 @@ export interface GraphEvidence {
   slide?: number | null
   source_url?: string | null
   sentence: string
+  chunk_id?: string | null
+  confidence?: number | null
 }
 
 export interface GraphEdge {
@@ -26,6 +30,7 @@ export interface GraphEdge {
   relation: string
   evidence_count: number
   evidence: GraphEvidence[]
+  confidence?: number | null
 }
 
 export interface GraphDocument {
@@ -58,6 +63,7 @@ export type GraphRebuildStatus =
   | 'completed'
   | 'completed_with_errors'
   | 'failed'
+  | 'cancelled'
 
 export interface GraphRebuildError {
   document_id: string
@@ -74,6 +80,8 @@ export interface GraphRebuildJob {
   skipped: number
   failed: number
   current_document: string | null
+  current_batch: number
+  total_batches: number
   force: boolean
   started_at: string | null
   finished_at: string | null
@@ -101,13 +109,9 @@ export interface GraphStatusResponse {
 export const GRAPH_VIEW_NODE_KINDS = [
   'document',
   'entity',
-  'relationship',
-  'evidence',
 ] as const
 
 export type GraphViewNodeKind = (typeof GRAPH_VIEW_NODE_KINDS)[number]
-
-export type GraphViewVisibility = Record<GraphViewNodeKind, boolean>
 
 export interface GraphViewDocumentData {
   kind: 'document'
@@ -124,28 +128,10 @@ export interface GraphViewEntityData {
   mentionCount: number
   documentCount: number
   documentIds: string[]
+  connectionCount: number
 }
 
-export interface GraphViewRelationshipData {
-  kind: 'relationship'
-  relationshipId: string
-  relation: string
-  sourceEntityId: string
-  targetEntityId: string
-  evidenceCount: number
-}
-
-export interface GraphViewEvidenceData {
-  kind: 'evidence'
-  evidence: GraphEvidence
-  relationshipId: string
-}
-
-export type GraphViewNodeData =
-  | GraphViewDocumentData
-  | GraphViewEntityData
-  | GraphViewRelationshipData
-  | GraphViewEvidenceData
+export type GraphViewNodeData = GraphViewDocumentData | GraphViewEntityData
 
 export interface GraphViewNode {
   id: string
@@ -154,17 +140,14 @@ export interface GraphViewNode {
   data: GraphViewNodeData
 }
 
-export type GraphViewEdgeKind =
-  | 'mentions'
-  | 'relation'
-  | 'supports'
-  | 'sourced-from'
+export type GraphViewEdgeKind = 'mentions' | 'relation'
 
 export interface GraphViewEdge {
   id: string
   source: string
   target: string
   kind: GraphViewEdgeKind
+  relation?: string
 }
 
 export interface GraphView {

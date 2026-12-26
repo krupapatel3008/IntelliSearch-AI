@@ -42,8 +42,8 @@ flowchart TD
 | No extractable text | `process_document` | Empty chunk list fails the document with "No readable text could be extracted from this file." If OCR ran and produced nothing readable, the message says OCR ran but recognized no text |
 | Embedding | `services/embedding_service.py` | Lazy-loaded `sentence-transformers` model (`all-MiniLM-L6-v2` by default), `normalize_embeddings=True`, batch size `EMBEDDING_BATCH_SIZE` (default 32), 384-dimensional vectors |
 | Indexing | `services/vector_store.py` | Deletes any existing vectors for the `document_id`, then adds `ids = "{document_id}:{chunk_index}"`, chunk text, embeddings (batched by 500), and metadata (`user_id`, `document_id`, `filename`, `page` or `-1`, `chunk_index`) to Chroma collection `intellisearch_chunks` (cosine) |
-| Knowledge graph | `services/graph_service.py` | When `GRAPH_ENABLED=true`, deterministically extracts known technical concepts and named entities, then links them only through explicit relation patterns or a single unambiguous nearby pronoun reference. Each edge stores its source sentence(s); co-occurrence alone does not create a relationship. Existing graph evidence/mentions for that document are replaced (best-effort: graph failure is logged and never fails the document) |
-| Completion | `process_document` | Sets `status = "ready"`, `page_count` (PDFs; `1` for images), `chunk_count`, `ocr_used`, `ocr_page_count`, clears `error_message`, deletes staged file in `finally` |
+| Knowledge graph | `services/graph_extraction.py`, `services/graph_service.py` | When `GRAPH_ENABLED=true`, extracts schema-validated entities and directional triples using the configured local LLM (Ollama by default), verifies endpoints/predicate against supporting text, and uses conservative regex fallback on provider failures. Rejected or ambiguous relationships are not persisted; evidence keeps source document, chunk/page, text, and available confidence metadata. |
+| Completion | `process_document` | Sets `status = "ready"`, `page_count` (PDFs; `1` for images), `chunk_count`, `ocr_used`, `ocr_page_count`, clears `error_message`, retains the original under `backend/originals/`, and deletes the staged copy |
 | Failure | `process_document` | Deletes partial vectors and graph rows, sets `status = "failed"`, `chunk_count = 0`, `ocr_used = false`, `ocr_page_count = 0`, and a user-safe `error_message`; staged file still deleted. Startup recovery marks previously `processing` docs as failed with a "please upload again" message |
 
 ## 3. Retrieval and grounded generation
@@ -129,6 +129,18 @@ with no provider key configured. Regenerate runs the same retrieval on the last
 user question and replaces the last assistant message (with static refusal
 included) only on success.
 
+### Optional Graph-enhanced retrieval
+
+`GRAPH_RAG_ENABLED` defaults to `false` and only changes Documents-mode
+retrieval. When enabled, vector retrieval still runs first; graph retrieval
+uses at most 5 seed entities, 12 one-hop relationships, 2 evidence rows per
+relationship, and 6 additional chunks. It filters to this user's ready
+documents, resolves evidence through exact Chroma chunk IDs and metadata, and
+checks the stored supporting text against the chunk. It performs no extra LLM
+calls. Verified graph chunks are deduplicated/merged into the existing ranked
+context, so the normal context budget and server-generated citations remain in
+force. Graph-retrieval failures are logged and fall back to vector-only RAG.
+
 ## 4. Related: Web grounding (brief)
 
 Web mode reuses the same safety and citation conventions without ChromaDB:
@@ -157,6 +169,7 @@ Web mode reuses the same safety and citation conventions without ChromaDB:
 | `OCR_TIMEOUT_SECONDS` | `60` | Tesseract timeout per page/image |
 | `TESSERACT_CMD` | `tesseract` | Tesseract executable or path |
 | `GRAPH_ENABLED` | `true` | Index knowledge graph rows during ingestion |
+| `GRAPH_RAG_ENABLED` | `false` | Add bounded graph-derived chunks to Documents-mode retrieval |
 | `GRAPH_MAX_EVIDENCE_PER_RELATIONSHIP` | `20` | Evidence cap per edge in graph responses |
 | `RAG_MIN_SIMILARITY` | `0.25` | Minimum hybrid score (0.65 cosine + 0.35 lexical overlap); higher = stricter grounding, more refusals |
 | `RAG_MAX_CONTEXT_CHARS` | `6000` | Hard prompt budget for excerpts |
@@ -180,17 +193,18 @@ Web mode reuses the same safety and citation conventions without ChromaDB:
   synthetic scan `AI` was read as `Al`). Empty-text PDF pages without embedded
   images still fail as unreadable rather than being guessed.
 - Knowledge graph extraction is deterministic pattern/rule-based over English
-  prose, including common RAG concepts and explicit relation verbs. It is not
-  an LLM extractor: it does not infer links from co-occurrence, resolve
-  ambiguous pronouns, or understand arbitrary paraphrases. Documents without
-  recognized entities and supported relation patterns yield an empty graph or
-  isolated entity nodes.
+  prose only as a conservative fallback. The primary extractor uses the
+  configured local LLM with strict schema validation and source-text checks;
+  ambiguous or unsupported triples are rejected. Model quality and fallback
+  vocabulary still limit recall.
 - Citations are the numbered excerpts included in the prompt; the backend does
   not verify inline `[n]` markers against the answer text.
 - Background indexing runs in-process and does not survive a backend restart
   mid-job; interrupted documents are marked failed and must be re-uploaded.
-- Original uploaded files are deleted after indexing; only extracted chunks are
-  retained in ChromaDB for the document viewer.
+- Original uploads are retained under `backend/originals/` until the document
+  is deleted. Graph rebuilds use stored Chroma chunks only; if those chunks are
+  unavailable, rebuilding fails closed rather than re-embedding or replacing
+  vectors.
 
 ## 7. Verification
 
@@ -202,7 +216,7 @@ Automated coverage lives in:
 - `backend/tests/test_vector_store.py` — real ChromaDB filtering and persistence
 - `backend/tests/test_integration_workflows.py` — upload → cited answer → deletion workflow
 - `backend/tests/test_ocr.py` — OCR detection/fallback, scanned-PDF page OCR, PNG/JPG OCR, OCR errors, end-to-end OCR → chunk → embed → Chroma → RAG retrieval, PDF text fast path untouched
-- `backend/tests/test_knowledge_graph.py` — extraction accuracy (including RAG concepts and evidence-backed cross-sentence links), deduplication, API persistence, filtering, insufficient-information handling, re-indexing, document deletion cleanup
+- `backend/tests/test_knowledge_graph.py` — structured extraction, evidence validation, deduplication, API persistence, filtering, empty graphs, safe rebuild behavior, and deletion cleanup
 
 Run all backend tests from `backend/`:
 
@@ -210,9 +224,7 @@ Run all backend tests from `backend/`:
 python -m pytest
 ```
 
-Verified on 2026-12-15: **172 backend tests passed** and **79 frontend tests
-passed across 15 files**; live OCR (scanned PDF + PNG via Tesseract), OCR text
-retrieval through RAG with Ollama, plain-PDF extraction fast path, graph
-persistence across a real backend restart, and deletion cleanup were verified
-against the running app (see
-[README](../README.md#testing--verification-results)).
+Latest automated validation: **275 backend tests passed** and **160 frontend
+tests passed across 25 files**, with TypeScript checks and the production build
+passing. Test fixtures are isolated; these checks do not rebuild real user
+graphs or modify project vectors.
